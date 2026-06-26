@@ -1,0 +1,232 @@
+# Fankhauser Audio
+
+Self-hosted audiobook streaming app. Node.js / Express + PostgreSQL, behind a
+Cloudflare Tunnel, running on an AlmaLinux 9 VM. Supports m4b chapter extraction,
+per-chapter navigation, resumable playback, and admin-managed libraries.
+
+---
+
+## Architecture
+
+```
+Browser
+  -> Cloudflare edge      (TLS, "Always Use HTTPS", 100 MB upload cap)
+  -> cloudflared tunnel   (forces "proxied"; reaches the origin privately)
+  -> Express @ localhost:3000   (pm2-managed, auto-starts via systemd)
+       ├─ PostgreSQL 16          (users, books, tracks, chapters, progress)
+       └─ /app/uploads           (cover images + .m4b files on disk)
+```
+
+- Audio is streamed via `GET /api/stream/:trackId` with HTTP range support (seeking).
+- Cover images are served statically from `/uploads/covers` only (audio is NOT
+  statically exposed — it must go through the authenticated stream route).
+- All logged-in users can see and play every book. Creating books, uploading
+  covers/tracks, and deleting are admin-only.
+
+---
+
+## Tech stack
+
+- Node.js 20, Express 4, express-session
+- PostgreSQL 16 (`pg`)
+- bcrypt (password hashing), multer (uploads), music-metadata + **ffprobe** (metadata/chapters)
+- pm2 (process manager), cloudflared (ingress)
+- Frontend: a single static `public/index.html` SPA (no build step)
+
+---
+
+## Repository layout
+
+```
+.
+├── server.js                 # Express entry: session, static, route mounts, trust proxy, :3000
+├── ecosystem.config.js       # pm2 config (NODE_ENV=production, PORT=3000)
+├── deploy.sh                 # pull latest + npm install + pm2 restart
+├── package.json / package-lock.json
+├── .env.example              # template for the real .env (which is gitignored)
+├── .gitignore                # excludes node_modules, uploads, .env, *.log, *.bak
+├── db/
+│   ├── init.js               # runs schema.sql against the DB (node db/init.js)
+│   └── schema.sql            # canonical schema (keep in sync with prod; see Schema notes)
+├── routes/
+│   ├── auth.js               # POST /auth/register, /auth/login, /auth/logout; GET /auth/me
+│   ├── books.js              # GET /books, /books/:id (all users); POST/PATCH/DELETE (admin); ffprobe chapter+duration extraction on upload
+│   ├── api.js                # GET /api/stream/:trackId (range), GET/POST /api/progress/:trackId
+│   └── admin.js              # admin user management (+ legacy per-user library grants, now unused)
+├── public/
+│   └── index.html            # entire SPA; feature regions marked with <!-- fankhauser-* --> comments
+├── library-tool.js           # server helper for the PowerShell GUI (scan / register / create-book)
+├── backfill-chapters.js      # re-extract chapters + duration for existing tracks (ffprobe)
+├── probe-chapters.js         # diagnostic: compare music-metadata vs ffprobe chapter detection
+└── tools/
+    └── FankhauserLibrary.ps1 # Windows GUI to upload + register audiobooks over SSH (add this from your PC)
+```
+
+### Frontend feature blocks (inside `public/index.html`)
+Each is a self-contained block tagged with an HTML comment marker:
+
+- `fankhauser-ux-fixes` — mobile overflow guard, single top bar, logout tears down the player, password-manager autocomplete hints
+- `fankhauser-cover-fix` — `object-fit: contain` (full cover, letterboxed) + populates the now-playing thumbnail
+- `fankhauser-chapters-ui` — collapsible chapter list per track in the book view + "current chapter" line in the player
+- `fankhauser-chapters-nav` — player prev/next buttons step chapters when the track has them
+- speed-persist — remembers playback speed per device (localStorage) and re-asserts it across tracks/play
+
+These are now plain inline markup. Edit them directly in the file; do not re-run any
+sed/append scripts.
+
+---
+
+## Environment variables (`.env`)
+
+Copy `.env.example` to `.env` and set:
+
+| Variable        | Purpose                                                        |
+|-----------------|---------------------------------------------------------------|
+| `DATABASE_URL`  | `postgresql://USER:PASSWORD@localhost:5432/fankhauser_audio`   |
+| `SESSION_SECRET`| Long random string (e.g. `openssl rand -hex 32`)              |
+| `NODE_ENV`      | `production` on the server                                     |
+| `PORT`          | `3000`                                                         |
+| `UPLOAD_PATH`   | `/app/uploads`                                                 |
+
+`.env` is gitignored and lives only on the server. Never commit it.
+
+> Note: `NODE_ENV=production` is also set in `ecosystem.config.js`, and pm2's value
+> wins over `.env` (dotenv does not override an already-set variable). The session
+> cookie is `Secure`, so the site MUST be served over HTTPS (see cloudflared).
+
+---
+
+## From-scratch server setup (AlmaLinux 9)
+
+Assumes a fresh VM. App lives in `/app`, owned by a service user `appuser`.
+
+### 1. System packages
+```bash
+# Node 20, git, PostgreSQL 16 client/server per your distro method
+# ffmpeg (provides ffprobe) via RPM Fusion + CRB:
+sudo dnf install -y epel-release
+sudo /usr/bin/crb enable
+sudo dnf install -y --nogpgcheck https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-9.noarch.rpm
+sudo dnf install -y ffmpeg
+ffprobe -version | head -1
+```
+
+### 2. PostgreSQL
+```bash
+# create role + database, e.g.:
+sudo -u postgres psql -c "CREATE USER fankhauser WITH PASSWORD 'CHANGEME';"
+sudo -u postgres psql -c "CREATE DATABASE fankhauser_audio OWNER fankhauser;"
+```
+
+### 3. App
+```bash
+sudo git clone git@github.com:itmachinist/fankhauser-audio.git /app
+sudo chown -R appuser:appuser /app
+cd /app
+sudo -u appuser cp .env.example .env      # then edit .env with real values
+sudo -u appuser npm install
+# load schema (psql is most reliable for a pg_dump-style schema.sql):
+sudo -u appuser bash -c 'DBURL=$(grep -E "^DATABASE_URL=" .env | cut -d= -f2-) && /usr/pgsql-16/bin/psql "$DBURL" -f db/schema.sql'
+```
+
+### 4. pm2 + auto-start on boot
+```bash
+sudo -u appuser pm2 start ecosystem.config.js
+sudo -u appuser pm2 save
+sudo -u appuser pm2 startup
+# run the exact 'sudo env PATH=... pm2 startup systemd -u appuser --hp /home/appuser' line it prints
+sudo -u appuser pm2 save
+systemctl is-enabled pm2-appuser     # should say: enabled
+```
+
+### 5. cloudflared tunnel
+- Tunnel config `/etc/cloudflared/config.yml` routes the hostname to `http://localhost:3000`.
+- In the Cloudflare dashboard: **SSL/TLS → Edge Certificates → Always Use HTTPS = On**
+  (required — the session cookie is Secure; without HTTPS, login silently fails on
+  some clients). Optionally enable HSTS.
+
+### 6. sudoers rule for the library GUI helper
+Lets the deploy/admin user run `library-tool.js` as root non-interactively:
+```bash
+echo "fankadmin ALL=(root) NOPASSWD: /usr/bin/node /app/library-tool.js *" | sudo tee /etc/sudoers.d/fankhauser-library
+sudo chmod 440 /etc/sudoers.d/fankhauser-library
+sudo visudo -c
+```
+(Use the exact path from `command -v node`.)
+
+### 7. Deploy key (so the server can `git pull` without prompts)
+```bash
+sudo -u appuser mkdir -p /home/appuser/.ssh && sudo -u appuser chmod 700 /home/appuser/.ssh
+sudo -u appuser ssh-keygen -t ed25519 -f /home/appuser/.ssh/id_ed25519 -N "" -C "fankhaudible-deploy"
+sudo -u appuser ssh-keyscan github.com >> /home/appuser/.ssh/known_hosts
+sudo -u appuser cat /home/appuser/.ssh/id_ed25519.pub   # add to GitHub repo Deploy keys (read-only)
+sudo -u appuser git -C /app remote set-url origin git@github.com:itmachinist/fankhauser-audio.git
+```
+
+---
+
+## Development & deploy loop
+
+1. Edit locally in Cursor (or any editor): `git clone`, change, commit, `git push`.
+2. Deploy to the server:
+   ```bash
+   ssh fankadmin@<server> "bash /app/deploy.sh"
+   ```
+   `deploy.sh` does `git pull --ff-only`, `npm install`, and `pm2 restart`.
+
+Rules:
+- The server's `/app` is a git checkout. **Do not hand-edit files on the server** —
+  the next pull will conflict. Make all changes via the repo.
+- `--ff-only` fails loudly if the server has diverged (e.g. someone edited it),
+  which is your cue to reconcile rather than auto-merge.
+
+---
+
+## Uploading audiobooks
+
+Cloudflare caps uploads at ~100 MB, so large m4b files cannot be added through the
+website. Two paths:
+
+- **Small files / covers:** upload via the web admin UI (covers are tiny; fine through Cloudflare).
+- **Large audiobooks:** use the PowerShell GUI (`tools/FankhauserLibrary.ps1`), which
+  `scp`s the file straight to the server (bypassing Cloudflare) and registers it via
+  `library-tool.js` (extracts chapters + duration with ffprobe). Requires the sudoers
+  rule above and SSH access.
+
+---
+
+## Maintenance scripts
+
+Run from `/app` (most need DB + ffprobe; run as a user with access):
+
+- `node backfill-chapters.js` — re-extract chapters/duration for every existing track.
+- `node probe-chapters.js` — show, per track, how many chapters music-metadata vs ffprobe sees.
+- `sudo node library-tool.js scan <incomingDir>` — JSON inventory (books, incoming files, registered tracks).
+
+---
+
+## Schema notes
+
+`db/schema.sql` should match production exactly. To refresh it from the live DB
+(captures the `chapters JSONB` column on `tracks` and everything else):
+```bash
+sudo -u appuser bash -c 'cd /app && DBURL=$(grep -E "^DATABASE_URL=" .env | cut -d= -f2-) && /usr/pgsql-16/bin/pg_dump --schema-only --no-owner --no-privileges "$DBURL" > db/schema.sql'
+```
+Commit the result. For a fresh DB, load it with `psql "$DBURL" -f db/schema.sql`.
+
+Tables: `users`, `books`, `tracks` (incl. `chapters JSONB`, `duration_seconds`),
+`user_library` (legacy; access is now open to all logged-in users),
+`playback_progress`, plus the session store.
+
+---
+
+## Operational notes / gotchas
+
+- **HTTPS is mandatory** — the session cookie is `Secure`; serving over plain HTTP
+  makes login appear to fail.
+- **pm2 must be `save`d + `startup`-enabled** or the app won't return after a reboot.
+- **ffmpeg/ffprobe** is required for chapter extraction; without it, chapters fall
+  back to none (duration still works via music-metadata).
+- **Backups worth taking:** the PostgreSQL database and `/app/uploads` (neither is in git).
+- `.bakN` copies of `index.html` may exist on the server from earlier manual edits;
+  they're gitignored and safe to delete.
