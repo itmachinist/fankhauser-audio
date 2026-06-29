@@ -19,10 +19,13 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { Pool } = require('pg');
+const { saveCoverFromAudio } = require('./lib/extract-cover');
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: false });
 
-const UPLOADS_BOOKS = path.join(__dirname, 'uploads', 'books');
+const UPLOAD_ROOT = process.env.UPLOAD_PATH || path.join(__dirname, 'uploads');
+const UPLOADS_BOOKS = path.join(UPLOAD_ROOT, 'books');
+const COVERS_DIR = path.join(UPLOAD_ROOT, 'covers');
 const AUDIO_EXT = ['.m4b', '.m4a', '.mp3', '.aac', '.ogg', '.oga', '.flac', '.wav'];
 
 function out(obj) { process.stdout.write(JSON.stringify(obj)); }
@@ -153,6 +156,20 @@ async function cmdRegister(incomingDir, b64) {
             try { fs.unlinkSync(src); } catch (e) { /* ignore */ }
 
             results.push({ file: safeName, ok: true, trackId: ins.rows[0].id, chapterCount: meta.chapters ? meta.chapters.length : 0, durationSeconds: meta.durationSeconds });
+
+            // Use embedded m4b art as book cover when none is set yet
+            try {
+                const bookRow = await pool.query('SELECT cover_image_path FROM books WHERE id = $1', [bookId]);
+                if (bookRow.rows[0] && !bookRow.rows[0].cover_image_path) {
+                    const coverPath = await saveCoverFromAudio(dest, COVERS_DIR);
+                    if (coverPath) {
+                        await pool.query('UPDATE books SET cover_image_path = $1 WHERE id = $2', [coverPath, bookId]);
+                        results[results.length - 1].coverExtracted = coverPath;
+                    }
+                }
+            } catch (e) {
+                process.stderr.write('cover extract failed for ' + safeName + ': ' + e.message + '\n');
+            }
         } catch (e) {
             results.push({ file: safeName, ok: false, error: e.message });
         }

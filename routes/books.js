@@ -3,10 +3,23 @@
  * Handles book listing, retrieval, creation, track upload, cover update, and deletion.
  */
 
+const path = require('path');
 const express = require('express');
+const { saveCoverFromAudio } = require('../lib/extract-cover');
 
 module.exports = (pool, upload) => {
     const router = express.Router();
+    const uploadRoot = process.env.UPLOAD_PATH || path.join(__dirname, '..', 'uploads');
+    const coversDir = path.join(uploadRoot, 'covers');
+
+    async function maybeSetCoverFromTrack(bookId, audioAbsPath) {
+        const bookRow = await pool.query('SELECT cover_image_path FROM books WHERE id = $1', [bookId]);
+        if (!bookRow.rows[0] || bookRow.rows[0].cover_image_path) return null;
+        const coverPath = await saveCoverFromAudio(audioAbsPath, coversDir);
+        if (!coverPath) return null;
+        await pool.query('UPDATE books SET cover_image_path = $1 WHERE id = $2', [coverPath, bookId]);
+        return coverPath;
+    }
 
     // GET /books - list all books with tracks
     router.get('/', async (req, res) => {
@@ -127,7 +140,21 @@ module.exports = (pool, upload) => {
                 'INSERT INTO tracks (book_id, title, track_number, file_path) VALUES ($1, $2, $3, $4) RETURNING id',
                 [bookId, title.trim(), parseInt(track_number, 10), filePath]
             );
-            return res.status(201).json({ success: true, trackId: result.rows[0].id });
+
+            let coverExtracted = null;
+            if (req.file) {
+                try {
+                    coverExtracted = await maybeSetCoverFromTrack(bookId, req.file.path);
+                } catch (e) {
+                    console.error('embedded cover extract:', e.message);
+                }
+            }
+
+            return res.status(201).json({
+                success: true,
+                trackId: result.rows[0].id,
+                ...(coverExtracted ? { coverExtracted } : {})
+            });
         } catch (err) {
             console.error('POST /books/:id/tracks error:', err);
             return res.status(500).json({ success: false, error: 'Internal server error' });
