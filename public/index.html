@@ -427,6 +427,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
                         <th width="50">#</th>
                         <th>Title</th>
                         <th>Duration</th>
+                        <th>Stream</th>
                     </tr>
                 </thead>
                 <tbody id="track-list-body"></tbody>
@@ -969,13 +970,41 @@ async function renderTrackList() {
 
         tdDur.innerText = strDur;
 
+        const tdStream = document.createElement('td');
+        tdStream.style.whiteSpace = 'nowrap';
+        tdStream.style.color = 'var(--text-muted)';
+        tdStream.style.fontSize = '0.85rem';
+        tdStream.innerText = formatTrackStream(track);
+
         tr.appendChild(tdNum);
         tr.appendChild(tdTitle);
         tr.appendChild(tdDur);
+        tr.appendChild(tdStream);
         
         tr.onclick = () => app.playTrack(track, idx);
         tbody.appendChild(tr);
     });
+}
+
+function formatFileBytes(n) {
+    if (!n) return '';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    let v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+}
+
+function formatTrackStream(track) {
+    const parts = [];
+    if (track.file_size_bytes) parts.push(formatFileBytes(track.file_size_bytes));
+    if (track.audio_bitrate) {
+        parts.push(track.audio_bitrate + 'k');
+        parts.push('~' + formatFileBytes(Math.round(track.audio_bitrate * 1000 / 8 * 3600)) + '/hr');
+    } else if (track.audio_codec) {
+        parts.push(String(track.audio_codec).toUpperCase());
+    }
+    return parts.length ? parts.join(' · ') : '—';
 }
 
 function updateActiveTrackRow(idx) {
@@ -1546,7 +1575,7 @@ window.addEventListener('beforeunload', () => {
           var chRow = document.createElement('tr');
           chRow.className = 'chapter-row';
           var td = document.createElement('td');
-          td.colSpan = 3;
+          td.colSpan = 4;
 
           var toggle = document.createElement('div');
           toggle.className = 'chapter-toggle';

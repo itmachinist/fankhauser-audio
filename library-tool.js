@@ -20,6 +20,7 @@ const { execFileSync } = require('child_process');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { Pool } = require('pg');
 const { saveCoverFromAudio } = require('./lib/extract-cover');
+const { optimizeAudioFile } = require('./lib/audio-encode');
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: false });
 
@@ -146,22 +147,41 @@ async function cmdRegister(incomingDir, b64) {
             fs.copyFileSync(src, dest);
             matchOwner(dest);
 
-            const meta = await extractMeta(dest, safeName);
+            const opt = await optimizeAudioFile(dest);
+            const finalAbs = opt.path;
+            const finalName = path.basename(finalAbs);
+
+            const meta = await extractMeta(finalAbs, safeName);
+            const enc = opt.probe;
 
             const ins = await pool.query(
-                'INSERT INTO tracks (book_id, title, track_number, file_path, duration_seconds, chapters) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING id',
-                [bookId, title, trackNumber, 'uploads/books/' + destName, meta.durationSeconds, meta.chapters ? JSON.stringify(meta.chapters) : null]
+                `INSERT INTO tracks (book_id, title, track_number, file_path, duration_seconds, chapters,
+                    file_size_bytes, audio_codec, audio_bitrate, audio_channels)
+                 VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10) RETURNING id`,
+                [
+                    bookId, title, trackNumber, 'uploads/books/' + finalName,
+                    meta.durationSeconds,
+                    meta.chapters ? JSON.stringify(meta.chapters) : null,
+                    enc.sizeBytes, enc.codec, enc.bitrateKbps, enc.channels
+                ]
             );
 
             try { fs.unlinkSync(src); } catch (e) { /* ignore */ }
 
-            results.push({ file: safeName, ok: true, trackId: ins.rows[0].id, chapterCount: meta.chapters ? meta.chapters.length : 0, durationSeconds: meta.durationSeconds });
+            results.push({
+                file: safeName, ok: true, trackId: ins.rows[0].id,
+                chapterCount: meta.chapters ? meta.chapters.length : 0,
+                durationSeconds: meta.durationSeconds,
+                encoding: enc,
+                optimizeAction: opt.action,
+                savedBytes: opt.savedBytes
+            });
 
             // Use embedded m4b art as book cover when none is set yet
             try {
                 const bookRow = await pool.query('SELECT cover_image_path FROM books WHERE id = $1', [bookId]);
                 if (bookRow.rows[0] && !bookRow.rows[0].cover_image_path) {
-                    const coverPath = await saveCoverFromAudio(dest, COVERS_DIR);
+                    const coverPath = await saveCoverFromAudio(finalAbs, COVERS_DIR);
                     if (coverPath) {
                         await pool.query('UPDATE books SET cover_image_path = $1 WHERE id = $2', [coverPath, bookId]);
                         results[results.length - 1].coverExtracted = coverPath;
