@@ -65,7 +65,7 @@ module.exports = (pool, upload) => {
 
 
             const tracksResult = await pool.query(
-                'SELECT id, title, track_number, duration_seconds, file_path FROM tracks WHERE book_id = $1 ORDER BY track_number ASC', [bookId]
+                'SELECT id, title, track_number, duration_seconds, file_path, chapters FROM tracks WHERE book_id = $1 ORDER BY track_number ASC', [bookId]
             );
 
             const book = bookResult.rows[0];
