@@ -41,7 +41,11 @@ Browser
 .
 ├── server.js                 # Express entry: session, static, route mounts, trust proxy, :3000
 ├── ecosystem.config.js       # pm2 config (NODE_ENV=production, PORT=3000)
-├── deploy.sh                 # pull latest + npm install + pm2 restart
+├── deploy.sh                 # pull latest + npm install + pm2 restart (run on server)
+├── scripts/
+│   └── deploy-remote.sh      # trigger deploy.sh over SSH from Cursor / your PC
+├── .github/workflows/
+│   └── deploy.yml            # auto-deploy on push to main (needs GitHub secrets)
 ├── package.json / package-lock.json
 ├── .env.example              # template for the real .env (which is gitignored)
 ├── .gitignore                # excludes node_modules, uploads, .env, *.log, *.bak
@@ -167,14 +171,67 @@ sudo -u appuser git -C /app remote set-url origin git@github.com:itmachinist/fan
 
 ## Development & deploy loop
 
-1. Edit locally in Cursor (or any editor): `git clone`, change, commit, `git push`.
-2. Deploy to the server:
-   ```bash
-   ssh fankadmin@<server> "bash /app/deploy.sh"
-   ```
-   `deploy.sh` does `git pull --ff-only`, `npm install`, and `pm2 restart`.
+1. Edit in Cursor (or any editor): change, commit, `git push`.
+2. Deploy — pick one of the options below (GitHub Actions is recommended).
 
-Rules:
+### Option A — automatic deploy on push (recommended)
+
+A GitHub Actions workflow (`.github/workflows/deploy.yml`) SSHs to the server and
+runs `/app/deploy.sh` whenever `main` is pushed, or when you trigger **Actions →
+Deploy to server → Run workflow** manually.
+
+**One-time setup (GitHub repo secrets):**
+
+| Secret | Value |
+|--------|-------|
+| `DEPLOY_HOST` | Server hostname or IP (same host you `ssh` to) |
+| `DEPLOY_USER` | `fankadmin` (or your deploy SSH user) |
+| `DEPLOY_SSH_KEY` | Private key that can SSH as that user (PEM, including `-----BEGIN…` lines) |
+
+**Create the deploy key (on your PC or the server):**
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/fankhauser-deploy -N "" -C "github-actions-deploy"
+```
+
+Add the **public** key to the server:
+
+```bash
+# on the server, as fankadmin:
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+echo "PASTE_PUBLIC_KEY_HERE" >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+```
+
+Copy the **private** key contents into the `DEPLOY_SSH_KEY` GitHub secret
+(**Settings → Secrets and variables → Actions → New repository secret**).
+
+After secrets are set, every `git push` to `main` from Cursor deploys automatically.
+You never need an interactive SSH session on the server for routine deploys.
+
+### Option B — one command from Cursor / your PC
+
+If you have SSH key auth configured locally (or in the Cursor cloud environment):
+
+```bash
+export DEPLOY_HOST=your.server.hostname
+export DEPLOY_USER=fankadmin
+./scripts/deploy-remote.sh
+```
+
+This runs `bash /app/deploy.sh` on the server over SSH — same result as logging in
+and running deploy by hand, but from your editor environment.
+
+### Option C — manual SSH (legacy)
+
+```bash
+ssh fankadmin@<server> "bash /app/deploy.sh"
+```
+
+`deploy.sh` does `git pull --ff-only`, `npm install`, and `pm2 restart`.
+
+### Deploy rules
+
 - The server's `/app` is a git checkout. **Do not hand-edit files on the server** —
   the next pull will conflict. Make all changes via the repo.
 - `--ff-only` fails loudly if the server has diverged (e.g. someone edited it),
