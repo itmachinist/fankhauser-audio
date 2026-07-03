@@ -433,7 +433,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
 </div>
 
 <div id="player-bar">
-    <audio id="audio-player" crossorigin="anonymous" style="display:none;"></audio>
+    <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" style="display:none;"></audio>
 
     <!-- Row 1: track info + controls (desktop: inline, mobile: first row) -->
     <div class="player-row-1" style="display:contents;">
@@ -1640,6 +1640,124 @@ window.addEventListener('beforeunload', () => {
           try { app.prevTrack(); } catch (e) {}
         }
       };
+    }
+  });
+})();
+</script>
+
+<!-- fankhauser-media-session -->
+<script>
+/* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS */
+(function () {
+  function audioEl() { return document.getElementById('audio-player'); }
+  function playBtn() { return document.getElementById('btn-play-pause'); }
+
+  function setPlayUi(playing) {
+    if (typeof state !== 'undefined') state.playing = !!playing;
+    var btn = playBtn();
+    if (btn) btn.textContent = playing ? '\u23F8' : '\u25B6';
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+    }
+  }
+
+  function mediaPlay() {
+    var a = audioEl();
+    if (!a || (typeof state !== 'undefined' && !state.isLoadedMetadata)) return;
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
+    }
+    var p = a.play();
+    if (p && p.catch) p.catch(function (e) { console.error('Play failed', e); });
+    setPlayUi(true);
+  }
+
+  function mediaPause() {
+    var a = audioEl();
+    if (!a) return;
+    a.pause();
+    setPlayUi(false);
+  }
+
+  function coverArtworkUrl() {
+    var thumb = document.getElementById('player-cover-thumb');
+    var detail = document.getElementById('detail-cover');
+    var src = (thumb && thumb.getAttribute('src')) || (detail && detail.getAttribute('src')) || '';
+    if (!src) return [];
+    var abs = src.indexOf('http') === 0 ? src : (window.location.origin + (src.charAt(0) === '/' ? src : '/' + src));
+    return [{ src: abs, sizes: '96x96', type: 'image/jpeg' }];
+  }
+
+  function updateMediaMetadata(track) {
+    if (!('mediaSession' in navigator) || !track) return;
+    var bookEl = document.getElementById('player-book-title');
+    var bookTitle = bookEl ? bookEl.textContent : '';
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || 'Unknown track',
+        artist: bookTitle || 'Fankhauser Audio',
+        album: bookTitle || 'Audiobook',
+        artwork: coverArtworkUrl()
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function initMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.setActionHandler('play', function () { mediaPlay(); });
+    navigator.mediaSession.setActionHandler('pause', function () { mediaPause(); });
+    navigator.mediaSession.setActionHandler('previoustrack', function () {
+      try { app.prevTrack(); } catch (e) {}
+    });
+    navigator.mediaSession.setActionHandler('nexttrack', function () {
+      try { app.nextTrack(); } catch (e) {}
+    });
+  }
+
+  window.addEventListener('DOMContentLoaded', function () {
+    initMediaSession();
+
+    var a = audioEl();
+    if (a) {
+      a.addEventListener('play', function () { setPlayUi(true); });
+      a.addEventListener('pause', function () { setPlayUi(false); });
+    }
+
+    function claimIOSPlayback() {
+      if (navigator.audioSession) {
+        try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
+      }
+    }
+    document.addEventListener('click', claimIOSPlayback, true);
+    document.addEventListener('touchstart', claimIOSPlayback, true);
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden || typeof state === 'undefined' || !state.playing) return;
+      var el = audioEl();
+      if (el && el.paused) mediaPlay();
+    });
+
+    if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
+      var origPlayTrack = app.playTrack;
+      app.playTrack = async function (track) {
+        var result = await origPlayTrack.apply(app, arguments);
+        updateMediaMetadata(track);
+        var el = audioEl();
+        setPlayUi(el && !el.paused);
+        return result;
+      };
+      app.__mediaWrapped = true;
+    }
+
+    if (typeof app !== 'undefined' && app && typeof app.togglePlay === 'function' && !app.__toggleWrapped) {
+      app.togglePlay = function () {
+        if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
+        var el = audioEl();
+        if (!el) return;
+        if (el.paused) mediaPlay();
+        else mediaPause();
+      };
+      app.__toggleWrapped = true;
     }
   });
 })();
