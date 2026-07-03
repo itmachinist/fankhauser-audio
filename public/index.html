@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f3460">
+    <link rel="manifest" href="/manifest.json">
     <title>Fankhauser Audio</title>
     
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -279,7 +281,21 @@
 #app-view{padding-bottom:0;}
 body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height) + env(safe-area-inset-bottom));}
 @media (max-width:600px){ #app{height:calc(100dvh - 44px);} #view-library > header{display:none;} }
+        .offline-badge {
+            position: absolute; top: 8px; right: 8px;
+            background: #4caf50; color: white; font-size: 0.65rem;
+            padding: 2px 8px; border-radius: 10px; font-weight: 600;
+        }
+        .book-card { position: relative; }
+        .offline-book-row {
+            display: flex; justify-content: space-between; align-items: center;
+            gap: 12px; padding: 10px 12px; background: var(--bg-dark); border-radius: 6px;
+        }
+        .offline-book-row .meta { flex: 1; min-width: 0; }
+        .offline-book-row .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .offline-book-row .sub { color: var(--text-muted); font-size: 0.8rem; }
 </style>
+    <script src="/offline.js"></script>
 </head>
 <body>
 
@@ -362,6 +378,17 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
                 </div>
             </header>
 
+            <div id="offline-banner" class="hidden" style="background:#2a3b55;padding:10px 14px;border-radius:6px;margin-bottom:16px;font-size:0.9rem;color:#ffcc00;"></div>
+
+            <div id="offline-panel" class="hidden" style="margin-bottom:24px;background:var(--bg-card);padding:16px;border-radius:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+                    <h2 style="font-size:1rem;margin:0;">Downloaded for offline</h2>
+                    <span id="offline-storage-label" style="color:var(--text-muted);font-size:0.85rem;"></span>
+                </div>
+                <div id="offline-books-list"></div>
+                <button id="btn-purge-all-offline" type="button" class="btn-small btn-danger" style="margin-top:12px;">Remove all downloads</button>
+            </div>
+
             <div id="books-grid" class="books-grid"></div>
         </section>
 
@@ -385,6 +412,12 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
                     <h3>Resume Listening</h3>
                     <span id="resume-info" style="flex:1;"></span>
                     <button class="btn-resume-play btn-primary">Play from here</button>
+                 </div>
+
+                 <div id="offline-controls" style="margin-top:16px;padding:14px;background:rgba(0,0,0,0.2);border-radius:8px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
+                    <button id="btn-download-book" type="button" class="btn-small btn-primary">Download for offline</button>
+                    <button id="btn-remove-offline-book" type="button" class="btn-small btn-danger hidden">Remove download</button>
+                    <span id="offline-book-status" style="font-size:0.9rem;color:var(--text-muted);flex:1;min-width:140px;"></span>
                  </div>
             </div>
 
@@ -505,7 +538,8 @@ const state = {
     tracksList: [], 
     resumeData: null, 
     playing: false,
-    isLoadedMetadata: false
+    isLoadedMetadata: false,
+    offlineMode: false
 };
 
 // --- DOM ELEMENTS ---
@@ -642,7 +676,12 @@ const app = {
         document.getElementById('player-title').innerText = track.title;
         document.getElementById('player-book-title').innerText = (state.currentBookId) ? await getBookTitle(state.currentBookId) : 'Unknown Book';
 
-        audio.src = `/api/stream/${track.id}`;
+        let streamSrc = `/api/stream/${track.id}`;
+        if (window.FankOffline) {
+            const blobUrl = await FankOffline.getTrackBlobUrl(track.id);
+            if (blobUrl) streamSrc = blobUrl;
+        }
+        audio.src = streamSrc;
 
         await new Promise(r => {
             if (audio.readyState >= 1) { r(); return; }
@@ -661,6 +700,9 @@ const app = {
             const progRes = await apiFetch(`/api/progress/${track.id}`, 'GET');
             if (progRes && progRes.success && progRes.position_seconds > 0) {
                 audio.currentTime = progRes.position_seconds;
+            } else if (window.FankOffline) {
+                const localPos = await FankOffline.getProgress(track.id);
+                if (localPos > 0) audio.currentTime = localPos;
             }
         }
 
@@ -1309,9 +1351,14 @@ function initPlayerUI() {
     function saveProgress() {
         if (state.currentTrackId && audio.currentTime > 0) {
             const pos = Math.floor(audio.currentTime);
-            apiFetch(`/api/progress/${state.currentTrackId}`, 'POST', { position_seconds: pos })
-                .then(r => { if (!r || !r.success) console.warn('Progress save failed:', r); })
-                .catch(e => console.error('Progress save error:', e));
+            if (window.FankOffline) {
+                FankOffline.saveProgress(state.currentTrackId, pos);
+            }
+            if (navigator.onLine) {
+                apiFetch(`/api/progress/${state.currentTrackId}`, 'POST', { position_seconds: pos })
+                    .then(r => { if (!r || !r.success) console.warn('Progress save failed:', r); })
+                    .catch(e => console.error('Progress save error:', e));
+            }
         }
     }
 
@@ -1793,6 +1840,357 @@ window.addEventListener('beforeunload', () => {
         app.__coverWrapped = true;
       }
     } catch (e) {}
+  });
+})();
+</script>
+
+<!-- fankhauser-offline -->
+<script>
+/* fankhauser-offline: per-book download, offline playback, purge controls */
+(function () {
+  var coverUrls = {};
+
+  function coverSrcForBook(book) {
+    if (!book) return '';
+    if (book.coverBlob) {
+      if (!coverUrls[book.id]) coverUrls[book.id] = URL.createObjectURL(book.coverBlob);
+      return coverUrls[book.id];
+    }
+    if (book.cover_image_path) return '/' + String(book.cover_image_path).replace(/^\//, '');
+    return '';
+  }
+
+  function showOfflineBanner() {
+    var el = document.getElementById('offline-banner');
+    if (!el) return;
+    el.textContent = navigator.onLine
+      ? 'Offline downloads available on this device.'
+      : 'You are offline. Only downloaded books are available.';
+    el.classList.remove('hidden');
+  }
+
+  function hideOfflineBanner() {
+    var el = document.getElementById('offline-banner');
+    if (el) el.classList.add('hidden');
+  }
+
+  async function refreshOfflinePanel() {
+    if (!window.FankOffline) return;
+    var panel = document.getElementById('offline-panel');
+    var list = document.getElementById('offline-books-list');
+    var label = document.getElementById('offline-storage-label');
+    if (!panel || !list) return;
+
+    var books = await FankOffline.getDownloadedBooks();
+    var summary = await FankOffline.getStorageSummary();
+
+    if (!books.length) {
+      panel.classList.add('hidden');
+      return;
+    }
+
+    panel.classList.remove('hidden');
+    if (label) label.textContent = summary.formatted + ' used · ' + books.length + ' book' + (books.length === 1 ? '' : 's');
+    list.innerHTML = '';
+
+    books.sort(function (a, b) {
+      return String(b.downloadedAt || '').localeCompare(String(a.downloadedAt || ''));
+    }).forEach(function (book) {
+      var row = document.createElement('div');
+      row.className = 'offline-book-row';
+      row.innerHTML =
+        '<div class="meta"><div class="title"></div><div class="sub"></div></div>' +
+        '<button type="button" class="btn-small">Open</button>' +
+        '<button type="button" class="btn-small btn-danger">Remove</button>';
+      row.querySelector('.title').textContent = book.title;
+      row.querySelector('.sub').textContent = (book.author || '') + ' · ' + FankOffline.formatBytes(book.bytesTotal || 0);
+      row.querySelector('.btn-small:not(.btn-danger)').onclick = function () {
+        state.currentBookId = book.id;
+        app.switchView('bookDetail');
+      };
+      row.querySelector('.btn-danger').onclick = async function () {
+        if (!confirm('Remove offline download for "' + book.title + '"?')) return;
+        await FankOffline.removeBook(book.id);
+        if (coverUrls[book.id]) { URL.revokeObjectURL(coverUrls[book.id]); delete coverUrls[book.id]; }
+        await refreshOfflinePanel();
+        await markOfflineBadges();
+        if (state.currentBookId === book.id) updateBookOfflineControls(book.id);
+        if (typeof libraryLoad === 'function' && !state.offlineMode) libraryLoad();
+      };
+      list.appendChild(row);
+    });
+  }
+
+  async function markOfflineBadges() {
+    if (!window.FankOffline) return;
+    var books = await FankOffline.getDownloadedBooks();
+    var ids = {};
+    books.forEach(function (b) { ids[b.id] = true; });
+    document.querySelectorAll('.book-card').forEach(function (card) {
+      var badge = card.querySelector('.offline-badge');
+      var bookId = card.getAttribute('data-book-id');
+      if (!bookId || !ids[bookId]) {
+        if (badge) badge.remove();
+        return;
+      }
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'offline-badge';
+        badge.textContent = 'Offline';
+        card.appendChild(badge);
+      }
+    });
+  }
+
+  async function libraryLoadOffline() {
+    var grid = document.getElementById('books-grid');
+    if (!grid || !window.FankOffline) return;
+    var books = await FankOffline.getDownloadedBooks();
+    grid.innerHTML = '';
+    if (!books.length) {
+      grid.innerHTML = '<p style="color:var(--text-muted)">No downloaded books. Connect to the internet to download titles for offline listening.</p>';
+      return;
+    }
+    books.forEach(function (book) {
+      renderBookCard({
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        _coverSrc: coverSrcForBook(book)
+      });
+    });
+    await markOfflineBadges();
+  }
+
+  async function updateBookOfflineControls(bookId) {
+    if (!window.FankOffline) return;
+    var dlBtn = document.getElementById('btn-download-book');
+    var rmBtn = document.getElementById('btn-remove-offline-book');
+    var status = document.getElementById('offline-book-status');
+    if (!dlBtn || !rmBtn || !status) return;
+
+    if (state.offlineMode) {
+      dlBtn.classList.add('hidden');
+      rmBtn.classList.add('hidden');
+      status.textContent = 'Playing from offline download.';
+      return;
+    }
+
+    var downloaded = await FankOffline.isBookDownloaded(bookId);
+    dlBtn.classList.toggle('hidden', downloaded);
+    rmBtn.classList.toggle('hidden', !downloaded);
+    status.textContent = downloaded ? 'Downloaded for offline listening.' : 'Download while on Wi‑Fi before travelling.';
+  }
+
+  async function renderBookDetailOffline(bookId) {
+    var book = await FankOffline.getBook(bookId);
+    if (!book) {
+      alert('This book is not available offline.');
+      app.switchView('library');
+      return;
+    }
+
+    state.currentBookId = bookId;
+    state.tracksList = book.tracks || [];
+
+    document.getElementById('detail-cover').src = coverSrcForBook(book);
+    document.getElementById('detail-title').innerText = book.title;
+    document.getElementById('detail-author').innerText = book.author;
+    document.getElementById('detail-desc').innerText = book.description || '';
+
+    var admContainer = document.getElementById('book-admin-controls');
+    if (admContainer) admContainer.classList.add('hidden');
+
+    var resumeArea = document.getElementById('resume-area');
+    resumeArea.classList.add('hidden');
+    state.resumeData = null;
+
+    var bestTrack = null;
+    var bestPos = 0;
+    for (var i = 0; i < state.tracksList.length; i++) {
+      var t = state.tracksList[i];
+      var pos = await FankOffline.getProgress(t.id);
+      if (pos > bestPos) { bestPos = pos; bestTrack = t; }
+    }
+    if (bestTrack && bestPos > 0) {
+      state.resumeData = { track_id: bestTrack.id, position_seconds: bestPos };
+      document.getElementById('resume-info').textContent = bestTrack.title + ' — ' + formatSeconds(bestPos);
+      resumeArea.classList.remove('hidden');
+      resumeArea.querySelector('.btn-resume-play').onclick = function () {
+        var idx = state.tracksList.findIndex(function (t) { return t.id === bestTrack.id; });
+        app.playTrack(state.tracksList[idx], idx, bestPos);
+      };
+    }
+
+    renderTrackList();
+    updateBookOfflineControls(bookId);
+  }
+
+  async function enterOfflineIfPossible() {
+    if (await FankOffline.hasDownloads()) {
+      state.offlineMode = true;
+      state.currentUser = { username: 'Offline', isAdmin: false };
+      document.getElementById('user-display-name').innerText = 'Offline';
+      var mun = document.getElementById('mobile-username'); if (mun) mun.textContent = 'Offline';
+      document.getElementById('app-view').classList.remove('hidden');
+      showOfflineBanner();
+      app.switchView('library');
+      return;
+    }
+    document.getElementById('app-view').classList.remove('hidden');
+    document.getElementById('view-login').classList.remove('hidden');
+  }
+
+  if (window.FankOffline) {
+    var origAuthCheck = authCheck;
+    authCheck = async function () {
+      try {
+        var res = await apiFetch('/auth/me', 'GET');
+        if (res.success) {
+          state.offlineMode = false;
+          state.currentUser = { username: res.username, isAdmin: !!res.isAdmin };
+          document.getElementById('user-display-name').innerText = res.username;
+          var mun = document.getElementById('mobile-username'); if (mun) mun.textContent = res.username;
+          var mab = document.getElementById('mobile-admin-btn'); if (mab && res.isAdmin) mab.classList.remove('hidden');
+          document.getElementById('app-view').classList.remove('hidden');
+          hideOfflineBanner();
+          FankOffline.syncProgressQueue(function (trackId, pos) {
+            return apiFetch('/api/progress/' + trackId, 'POST', { position_seconds: pos })
+              .then(function (r) { return !!(r && r.success); });
+          });
+          app.switchView('library');
+        } else {
+          await enterOfflineIfPossible();
+        }
+      } catch (e) {
+        await enterOfflineIfPossible();
+      }
+    };
+
+    var origLibraryLoad = libraryLoad;
+    libraryLoad = async function () {
+      await refreshOfflinePanel();
+      if (state.offlineMode || !navigator.onLine) {
+        return libraryLoadOffline();
+      }
+      var grid = document.getElementById('books-grid');
+      if (grid) grid.innerHTML = '<p style="color:var(--text-muted)">Loading...</p>';
+      var res = await apiFetch('/books', 'GET');
+      if (res && res.success && Array.isArray(res.books)) {
+        grid.innerHTML = '';
+        res.books.forEach(function (book) { renderBookCard(book); });
+        await markOfflineBadges();
+      } else {
+        await libraryLoadOffline();
+      }
+    };
+
+    var origRenderBookCard = renderBookCard;
+    renderBookCard = function (book) {
+      origRenderBookCard(book);
+      var grid = document.getElementById('books-grid');
+      var card = grid && grid.lastElementChild;
+      if (card) {
+        card.setAttribute('data-book-id', book.id);
+        if (book._coverSrc) {
+          var img = card.querySelector('img');
+          if (img) img.src = book._coverSrc;
+        }
+      }
+    };
+
+    var origBookDetailRender = bookDetailRender;
+    bookDetailRender = async function (bookId) {
+      if (state.offlineMode || !navigator.onLine) {
+        return renderBookDetailOffline(bookId);
+      }
+      await origBookDetailRender(bookId);
+      await updateBookOfflineControls(bookId);
+    };
+  }
+
+  window.addEventListener('DOMContentLoaded', function () {
+    if (!window.FankOffline) return;
+
+    FankOffline.init().then(function () {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js').catch(function (e) {
+          console.warn('Service worker registration failed', e);
+        });
+      }
+      refreshOfflinePanel();
+    });
+
+    var dlBtn = document.getElementById('btn-download-book');
+    if (dlBtn) {
+      dlBtn.addEventListener('click', async function () {
+        if (!state.currentBookId || !navigator.onLine) {
+          alert('Connect to the internet to download books.');
+          return;
+        }
+        dlBtn.disabled = true;
+        var status = document.getElementById('offline-book-status');
+        try {
+          await FankOffline.downloadBook(state.currentBookId, function (info) {
+            if (!status) return;
+            if (info.phase === 'track') {
+              status.textContent = 'Downloading ' + info.current + '/' + info.total + ': ' + info.trackTitle;
+            } else if (info.phase === 'done') {
+              status.textContent = 'Download complete.';
+            } else if (info.phase === 'start') {
+              status.textContent = 'Starting download…';
+            }
+          });
+          await refreshOfflinePanel();
+          await markOfflineBadges();
+          await updateBookOfflineControls(state.currentBookId);
+        } catch (e) {
+          console.error(e);
+          alert('Download failed: ' + (e.message || e));
+          if (status) status.textContent = 'Download failed.';
+        } finally {
+          dlBtn.disabled = false;
+        }
+      });
+    }
+
+    var rmBtn = document.getElementById('btn-remove-offline-book');
+    if (rmBtn) {
+      rmBtn.addEventListener('click', async function () {
+        if (!state.currentBookId) return;
+        if (!confirm('Remove the offline download for this book?')) return;
+        await FankOffline.removeBook(state.currentBookId);
+        if (coverUrls[state.currentBookId]) {
+          URL.revokeObjectURL(coverUrls[state.currentBookId]);
+          delete coverUrls[state.currentBookId];
+        }
+        await refreshOfflinePanel();
+        await markOfflineBadges();
+        await updateBookOfflineControls(state.currentBookId);
+      });
+    }
+
+    var purgeBtn = document.getElementById('btn-purge-all-offline');
+    if (purgeBtn) {
+      purgeBtn.addEventListener('click', async function () {
+        if (!confirm('Remove ALL offline downloads from this device?')) return;
+        await FankOffline.removeAll();
+        Object.keys(coverUrls).forEach(function (k) { URL.revokeObjectURL(coverUrls[k]); });
+        coverUrls = {};
+        await refreshOfflinePanel();
+        await markOfflineBadges();
+        if (state.offlineMode) await libraryLoadOffline();
+      });
+    }
+
+    window.addEventListener('online', function () {
+      if (!state.offlineMode) {
+        FankOffline.syncProgressQueue(function (trackId, pos) {
+          return apiFetch('/api/progress/' + trackId, 'POST', { position_seconds: pos })
+            .then(function (r) { return !!(r && r.success); });
+        });
+      }
+    });
   });
 })();
 </script>
