@@ -27,6 +27,10 @@ CREATE TABLE tracks (
     track_number INTEGER NOT NULL,
     file_path VARCHAR(255),
     duration_seconds INTEGER,
+    file_size_bytes BIGINT,
+    audio_codec VARCHAR(20),
+    audio_bitrate INTEGER,
+    audio_channels SMALLINT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
