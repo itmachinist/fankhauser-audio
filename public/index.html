@@ -1724,10 +1724,17 @@ window.addEventListener('beforeunload', () => {
 
 <!-- fankhauser-media-session -->
 <script>
-/* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS */
+/* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS
+ *
+ * iOS uses two different remote-control paths:
+ * - Lock screen: explicit Play and Pause buttons -> pause handler
+ * - Bluetooth: usually ONE button that TOGGLES based on playbackState
+ *   If playbackState says "paused" while audio is playing, BT sends "play"
+ *   (no-op) instead of pause — exactly "play works, pause doesn't".
+ */
 (function () {
-  var handlersBound = false;
   var lastTrack = null;
+  var lastStateHeal = 0;
 
   function audioEl() { return document.getElementById('audio-player'); }
   function playBtn() { return document.getElementById('btn-play-pause'); }
@@ -1744,11 +1751,29 @@ window.addEventListener('beforeunload', () => {
     if (btn) btn.textContent = playing ? '\u23F8' : '\u25B6';
   }
 
+  function setMediaPlaying() {
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+  }
+
+  function setMediaPaused() {
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  }
+
   function syncPlaybackState() {
-    if (!('mediaSession' in navigator)) return;
     var a = audioEl();
     if (!a) return;
-    navigator.mediaSession.playbackState = a.paused ? 'paused' : 'playing';
+    if (a.paused) setMediaPaused();
+    else setMediaPlaying();
+  }
+
+  function healPlaybackState() {
+    var a = audioEl();
+    if (!a || !('mediaSession' in navigator)) return;
+    if (!a.paused && navigator.mediaSession.playbackState !== 'playing') {
+      setMediaPlaying();
+    } else if (a.paused && navigator.mediaSession.playbackState !== 'paused') {
+      setMediaPaused();
+    }
   }
 
   function syncPositionState() {
@@ -1801,10 +1826,13 @@ window.addEventListener('beforeunload', () => {
     var p = a.play();
     if (p && p.then) {
       p.then(function () {
-        syncPlaybackState();
+        setMediaPlaying();
         setPlayUi(true);
         syncPositionState();
       }).catch(function (e) { console.error('Play failed', e); });
+    } else {
+      setMediaPlaying();
+      setPlayUi(true);
     }
   }
 
@@ -1812,33 +1840,44 @@ window.addEventListener('beforeunload', () => {
     var a = audioEl();
     if (!a) return;
     a.pause();
-    syncPlaybackState();
+    setMediaPaused();
     setPlayUi(false);
   }
 
-  // iOS requires action handlers registered during a user gesture (first play tap).
+  function setHandler(action, fn) {
+    try { navigator.mediaSession.setActionHandler(action, fn); } catch (e) { /* unsupported */ }
+  }
+
+  // Re-bind on each playing event — iOS 17+ requires handlers while audio is active.
   function bindMediaSessionHandlers() {
     if (!('mediaSession' in navigator)) return;
-    if (handlersBound) return;
-    handlersBound = true;
 
-    try {
-      navigator.mediaSession.setActionHandler('play', function () { mediaPlay(); });
-      navigator.mediaSession.setActionHandler('pause', function () { mediaPause(); });
-      navigator.mediaSession.setActionHandler('previoustrack', function () {
-        try { app.prevTrack(); } catch (e) {}
-      });
-      navigator.mediaSession.setActionHandler('nexttrack', function () {
-        try { app.nextTrack(); } catch (e) {}
-      });
-      // Avoid seek handlers — on iOS they can hide prev/next buttons.
-      ['seekbackward', 'seekforward', 'seekto', 'stop'].forEach(function (action) {
-        try { navigator.mediaSession.setActionHandler(action, null); } catch (e) { /* ignore */ }
-      });
-    } catch (e) {
-      console.warn('Media session handler setup failed', e);
-      handlersBound = false;
-    }
+    setHandler('play', function () {
+      var a = audioEl();
+      // Bluetooth toggle: if OS thinks we are paused but audio is playing, it sends
+      // "play" when the user wanted pause. Toggle instead of no-op.
+      if (a && !a.paused) {
+        mediaPause();
+        return;
+      }
+      mediaPlay();
+    });
+
+    setHandler('pause', function () { mediaPause(); });
+
+    // Some headsets / CarPlay send stop instead of pause.
+    setHandler('stop', function () { mediaPause(); });
+
+    setHandler('previoustrack', function () {
+      try { app.prevTrack(); } catch (e) {}
+    });
+    setHandler('nexttrack', function () {
+      try { app.nextTrack(); } catch (e) {}
+    });
+
+    ['seekbackward', 'seekforward', 'seekto'].forEach(function (action) {
+      setHandler(action, null);
+    });
   }
 
   function activateMediaSession(track) {
@@ -1860,16 +1899,31 @@ window.addEventListener('beforeunload', () => {
     if (a) {
       if (a.parentNode !== document.body) document.body.appendChild(a);
 
+      a.addEventListener('play', function () {
+        setMediaPlaying();
+        setPlayUi(true);
+      });
       a.addEventListener('playing', function () {
-        syncPlaybackState();
+        bindMediaSessionHandlers();
+        setMediaPlaying();
         setPlayUi(true);
         syncPositionState();
       });
       a.addEventListener('pause', function () {
-        syncPlaybackState();
+        setMediaPaused();
         setPlayUi(false);
       });
-      a.addEventListener('timeupdate', syncPositionState);
+      a.addEventListener('ended', setMediaPaused);
+      a.addEventListener('waiting', setMediaPaused);
+
+      a.addEventListener('timeupdate', function () {
+        syncPositionState();
+        var now = Date.now();
+        if (now - lastStateHeal > 2000) {
+          lastStateHeal = now;
+          healPlaybackState();
+        }
+      });
       a.addEventListener('loadedmetadata', syncPositionState);
     }
 
@@ -1883,10 +1937,12 @@ window.addEventListener('beforeunload', () => {
       }, true);
     }
 
+    // Do NOT auto-resume on visibility change — it fights user-initiated pause.
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden || typeof state === 'undefined' || !state.playing) return;
-      var el = audioEl();
-      if (el && el.paused) mediaPlay();
+      if (document.hidden) return;
+      syncPlaybackState();
+      syncPositionState();
+      updateMediaMetadata(currentTrack());
     });
 
     if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
