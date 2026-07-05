@@ -467,7 +467,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
 </div>
 
 <div id="player-bar">
-    <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" style="display:none;"></audio>
+    <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" x-webkit-airplay="allow" style="display:none;"></audio>
 
     <!-- Row 1: track info + controls (desktop: inline, mobile: first row) -->
     <div class="player-row-1" style="display:contents;">
@@ -663,6 +663,7 @@ const app = {
     },
 
     playTrack: async (track, index, startPosition = null) => {
+        if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
         state.currentTrackId = track.id;
         state.tracksList = track.track_list || state.tracksList || []; 
         state.isLoadedMetadata = false;
@@ -1725,34 +1726,42 @@ window.addEventListener('beforeunload', () => {
 <script>
 /* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS */
 (function () {
+  var handlersBound = false;
+  var lastTrack = null;
+
   function audioEl() { return document.getElementById('audio-player'); }
   function playBtn() { return document.getElementById('btn-play-pause'); }
+
+  function currentTrack() {
+    if (lastTrack) return lastTrack;
+    if (typeof state === 'undefined' || !state.currentTrackId || !state.tracksList) return null;
+    return state.tracksList.find(function (t) { return t.id === state.currentTrackId; }) || null;
+  }
 
   function setPlayUi(playing) {
     if (typeof state !== 'undefined') state.playing = !!playing;
     var btn = playBtn();
     if (btn) btn.textContent = playing ? '\u23F8' : '\u25B6';
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
-    }
   }
 
-  function mediaPlay() {
-    var a = audioEl();
-    if (!a || (typeof state !== 'undefined' && !state.isLoadedMetadata)) return;
-    if (navigator.audioSession) {
-      try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
-    }
-    var p = a.play();
-    if (p && p.catch) p.catch(function (e) { console.error('Play failed', e); });
-    setPlayUi(true);
-  }
-
-  function mediaPause() {
+  function syncPlaybackState() {
+    if (!('mediaSession' in navigator)) return;
     var a = audioEl();
     if (!a) return;
-    a.pause();
-    setPlayUi(false);
+    navigator.mediaSession.playbackState = a.paused ? 'paused' : 'playing';
+  }
+
+  function syncPositionState() {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+    var a = audioEl();
+    if (!a || !a.duration || isNaN(a.duration)) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: a.duration,
+        playbackRate: a.playbackRate || 1,
+        position: Math.min(a.currentTime, a.duration)
+      });
+    } catch (e) { /* ignore */ }
   }
 
   function coverArtworkUrl() {
@@ -1778,34 +1787,101 @@ window.addEventListener('beforeunload', () => {
     } catch (e) { /* ignore */ }
   }
 
-  function initMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-    navigator.mediaSession.setActionHandler('play', function () { mediaPlay(); });
-    navigator.mediaSession.setActionHandler('pause', function () { mediaPause(); });
-    navigator.mediaSession.setActionHandler('previoustrack', function () {
-      try { app.prevTrack(); } catch (e) {}
-    });
-    navigator.mediaSession.setActionHandler('nexttrack', function () {
-      try { app.nextTrack(); } catch (e) {}
-    });
+  function claimIOSPlayback() {
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
+    }
   }
 
-  window.addEventListener('DOMContentLoaded', function () {
-    initMediaSession();
+  function mediaPlay() {
+    var a = audioEl();
+    if (!a || !a.src) return;
+    if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
+    claimIOSPlayback();
+    var p = a.play();
+    if (p && p.then) {
+      p.then(function () {
+        syncPlaybackState();
+        setPlayUi(true);
+        syncPositionState();
+      }).catch(function (e) { console.error('Play failed', e); });
+    }
+  }
 
+  function mediaPause() {
+    var a = audioEl();
+    if (!a) return;
+    a.pause();
+    syncPlaybackState();
+    setPlayUi(false);
+  }
+
+  // iOS requires action handlers registered during a user gesture (first play tap).
+  function bindMediaSessionHandlers() {
+    if (!('mediaSession' in navigator)) return;
+    if (handlersBound) return;
+    handlersBound = true;
+
+    try {
+      navigator.mediaSession.setActionHandler('play', function () { mediaPlay(); });
+      navigator.mediaSession.setActionHandler('pause', function () { mediaPause(); });
+      navigator.mediaSession.setActionHandler('previoustrack', function () {
+        try { app.prevTrack(); } catch (e) {}
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', function () {
+        try { app.nextTrack(); } catch (e) {}
+      });
+      // Avoid seek handlers — on iOS they can hide prev/next buttons.
+      ['seekbackward', 'seekforward', 'seekto', 'stop'].forEach(function (action) {
+        try { navigator.mediaSession.setActionHandler(action, null); } catch (e) { /* ignore */ }
+      });
+    } catch (e) {
+      console.warn('Media session handler setup failed', e);
+      handlersBound = false;
+    }
+  }
+
+  function activateMediaSession(track) {
+    if (track) {
+      lastTrack = track;
+      updateMediaMetadata(track);
+    } else if (currentTrack()) {
+      updateMediaMetadata(currentTrack());
+    }
+    claimIOSPlayback();
+    bindMediaSessionHandlers();
+    syncPlaybackState();
+  }
+
+  window.__fankActivateMediaSession = activateMediaSession;
+
+  window.addEventListener('DOMContentLoaded', function () {
     var a = audioEl();
     if (a) {
-      a.addEventListener('play', function () { setPlayUi(true); });
-      a.addEventListener('pause', function () { setPlayUi(false); });
+      if (a.parentNode !== document.body) document.body.appendChild(a);
+
+      a.addEventListener('playing', function () {
+        syncPlaybackState();
+        setPlayUi(true);
+        syncPositionState();
+      });
+      a.addEventListener('pause', function () {
+        syncPlaybackState();
+        setPlayUi(false);
+      });
+      a.addEventListener('timeupdate', syncPositionState);
+      a.addEventListener('loadedmetadata', syncPositionState);
     }
 
-    function claimIOSPlayback() {
-      if (navigator.audioSession) {
-        try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
-      }
-    }
     document.addEventListener('click', claimIOSPlayback, true);
     document.addEventListener('touchstart', claimIOSPlayback, true);
+
+    var btn = playBtn();
+    if (btn) {
+      btn.addEventListener('click', function () {
+        activateMediaSession(currentTrack());
+      }, true);
+    }
 
     document.addEventListener('visibilitychange', function () {
       if (document.hidden || typeof state === 'undefined' || !state.playing) return;
@@ -1816,10 +1892,11 @@ window.addEventListener('beforeunload', () => {
     if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
       var origPlayTrack = app.playTrack;
       app.playTrack = async function (track) {
+        activateMediaSession(track);
         var result = await origPlayTrack.apply(app, arguments);
         updateMediaMetadata(track);
-        var el = audioEl();
-        setPlayUi(el && !el.paused);
+        syncPlaybackState();
+        syncPositionState();
         return result;
       };
       app.__mediaWrapped = true;
@@ -1830,8 +1907,12 @@ window.addEventListener('beforeunload', () => {
         if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
         var el = audioEl();
         if (!el) return;
-        if (el.paused) mediaPlay();
-        else mediaPause();
+        if (el.paused) {
+          activateMediaSession(currentTrack());
+          mediaPlay();
+        } else {
+          mediaPause();
+        }
       };
       app.__toggleWrapped = true;
     }
