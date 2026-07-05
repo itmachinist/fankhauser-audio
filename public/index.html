@@ -294,6 +294,14 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
         .offline-book-row .meta { flex: 1; min-width: 0; }
         .offline-book-row .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .offline-book-row .sub { color: var(--text-muted); font-size: 0.8rem; }
+        #app-version {
+            font-size: 0.72rem;
+            color: var(--text-muted);
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            opacity: 0.85;
+        }
+        #sidebar-version { margin-top: auto; padding-top: 16px; }
 </style>
     <script src="/offline.js"></script>
 </head>
@@ -301,7 +309,10 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
 
 <!-- Mobile top nav (hidden on desktop) -->
 <div id="mobile-nav">
-    <span class="mobile-nav-logo">Fankhauser Audio</span>
+    <div style="display:flex;flex-direction:column;min-width:0;">
+        <span class="mobile-nav-logo">Fankhauser Audio</span>
+        <span id="app-version-mobile" class="hidden" style="font-size:0.65rem;color:var(--text-muted);font-variant-numeric:tabular-nums;"></span>
+    </div>
     <div class="mobile-nav-actions">
         <span id="mobile-username" style="font-size:0.85rem;color:var(--text-muted);"></span>
         <button id="mobile-admin-btn" class="btn-small hidden" onclick="app.switchView('admin')">Admin</button>
@@ -314,6 +325,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
         <div class="logo">Fankhauser Audio</div>
         <div id="auth-view-container" style="width:100%; height:100%; display:flex; flex-direction:column; justify-content:center; padding:40px;">
         </div>
+        <div id="sidebar-version" class="hidden"><span id="app-version"></span></div>
     </nav>
 
     <main id="app-view" class="hidden">
@@ -372,6 +384,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
             <header style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 30px;">
                 <h1>Library</h1>
                 <div style="display:flex; gap: 15px; align-items:center;">
+                    <span id="app-version-header" class="hidden"></span>
                     <span id="user-display-name" style="font-weight:600;">User</span>
                     <button id="btn-admin-toggle-nav" class="btn-small">Admin</button>
                     <button id="btn-logout" class="btn-small btn-danger">Logout</button>
@@ -2360,6 +2373,49 @@ window.addEventListener('beforeunload', () => {
         });
       }
     });
+  });
+})();
+</script>
+
+<!-- fankhauser-app-version -->
+<script>
+(function () {
+  function formatDeployedAt(iso) {
+    if (!iso) return '';
+    try {
+      return new Date(iso).toLocaleString(undefined, {
+        month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+      });
+    } catch (e) { return ''; }
+  }
+
+  function renderVersion(info) {
+    if (!info || !info.commit) return;
+    var label = 'v' + (info.version || '?') + ' \u00b7 ' + info.commit;
+    var tip = info.branch + ' @ ' + (info.commitFull || info.commit);
+    if (info.deployedAt) tip += '\nDeployed: ' + formatDeployedAt(info.deployedAt);
+
+    ['app-version', 'app-version-header', 'app-version-mobile'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = label;
+      el.title = tip;
+      el.classList.remove('hidden');
+    });
+    var sidebar = document.getElementById('sidebar-version');
+    if (sidebar) sidebar.classList.remove('hidden');
+  }
+
+  function loadVersion() {
+    fetch('/version.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(renderVersion)
+      .catch(function () {});
+  }
+
+  window.addEventListener('DOMContentLoaded', loadVersion);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) loadVersion();
   });
 })();
 </script>
