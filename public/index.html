@@ -2243,12 +2243,15 @@ window.addEventListener('beforeunload', () => {
         try {
           await FankOffline.downloadBook(state.currentBookId, function (info) {
             if (!status) return;
-            if (info.phase === 'track') {
+            if (info.phase === 'track-bytes' && info.bytesTotal) {
+              status.textContent = 'Downloading ' + info.current + '/' + info.total + ': ' + info.trackTitle +
+                ' (' + FankOffline.formatBytes(info.bytesDone) + ' / ' + FankOffline.formatBytes(info.bytesTotal) + ')';
+            } else if (info.phase === 'track') {
               status.textContent = 'Downloading ' + info.current + '/' + info.total + ': ' + info.trackTitle;
             } else if (info.phase === 'done') {
               status.textContent = 'Download complete.';
             } else if (info.phase === 'start') {
-              status.textContent = 'Starting download…';
+              status.textContent = 'Starting download… (use Wi‑Fi for large books)';
             }
           });
           await refreshOfflinePanel();
