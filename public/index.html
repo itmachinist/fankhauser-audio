@@ -26,13 +26,24 @@
 
         * { box-sizing: border-box; margin: 0; padding: 0; }
 
+        html {
+            -webkit-text-size-adjust: 100%;
+            text-size-adjust: 100%;
+            max-width: 100%;
+            overflow-x: hidden;
+        }
+
         body {
             font-family: 'Inter', sans-serif;
             background-color: var(--bg-dark);
             color: var(--text-main);
             height: 100dvh;
+            height: 100svh;
+            width: 100%;
+            max-width: 100%;
             display: flex;
             overflow: hidden; /* Main scroll handled inside app */
+            overflow-x: hidden;
         }
 
         /* Utility */
@@ -45,7 +56,28 @@
         #app {
             display: flex;
             width: 100%;
+            max-width: 100%;
+            min-width: 0;
+            flex: 1;
+            min-height: 0;
             height: calc(100% - var(--player-height));
+        }
+
+        #app-view {
+            flex: 1;
+            min-width: 0;
+            min-height: 0;
+            width: 100%;
+            max-width: 100%;
+            overflow-x: hidden;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior-x: none;
+            touch-action: pan-y;
+        }
+
+        body:has(#player-bar.visible) #app-view {
+            padding-bottom: calc(var(--player-height) + env(safe-area-inset-bottom));
         }
 
         /* Sidebar */
@@ -102,9 +134,11 @@
         .detail-desc { color: var(--text-muted); line-height: 1.6; max-width: 80ch; }
 
         /* Tables */
-        table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 0.95rem; }
-        th, td { text-align: left; padding: 12px; border-bottom: 1px solid var(--border-color); }
+        .track-table-wrap { width: 100%; max-width: 100%; overflow-x: hidden; }
+        table { width: 100%; max-width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 0.95rem; table-layout: fixed; }
+        th, td { text-align: left; padding: 12px; border-bottom: 1px solid var(--border-color); overflow: hidden; text-overflow: ellipsis; }
         th { color: var(--text-muted); font-weight: 500; }
+        td:nth-child(2) { white-space: nowrap; }
         
         .track-row { cursor: pointer; transition: background 0.2s; height: 48px;} /* Fixed height for list */
         .track-row:hover { background: rgba(233, 69, 96, 0.1); }
@@ -134,6 +168,26 @@
             z-index: 100; transform: translateY(100%); transition: transform 0.3s ease-out;
         }
         #player-bar.visible { transform: translateY(0); }
+
+        /* Player rows: desktop = single horizontal bar */
+        .player-row-1 {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+            flex-shrink: 0;
+            min-width: 0;
+        }
+        .player-row-2 {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+        }
+        .player-row-3 {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-shrink: 0;
+        }
 
         /* Fixed left: track info */
         .player-info { display: flex; align-items: center; gap: 12px; min-width: 200px; max-width: 260px; flex-shrink: 0; }
@@ -165,10 +219,12 @@
         @media (max-width: 600px) {
             :root {
                 --sidebar-width: 0px;
-                --player-height: 130px; /* taller player for 2-row layout */
+                --player-height: 160px;
             }
 
-            body { flex-direction: column; overflow: hidden; }
+            body { flex-direction: column; overflow: hidden; overflow-x: hidden; }
+
+            input, select, textarea { font-size: 16px; }
 
             /* Hide sidebar, show mobile bottom nav instead */
             #sidebar { display: none; }
@@ -189,14 +245,24 @@
             /* App layout */
             #app {
                 flex-direction: column;
-                height: calc(100dvh - 44px - var(--player-height));
+                flex: 1;
+                min-height: 0;
+                height: auto;
                 width: 100%;
+                max-width: 100%;
             }
 
-            #main-content { flex: 1; overflow-y: auto; }
+            #mobile-nav { min-width: 0; max-width: 100%; }
 
             /* Reduce padding */
-            .view-section { padding: 16px; }
+            .view-section { padding: 16px; max-width: 100%; }
+
+            /* Hide stream metadata column — too wide for phone screens */
+            .col-stream { display: none; }
+
+            #resume-area { flex-wrap: wrap; }
+            #offline-controls { max-width: 100%; }
+            #offline-book-status { min-width: 0 !important; }
 
             /* Book grid: 2 columns on mobile */
             .books-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; }
@@ -214,21 +280,25 @@
             /* Auth card */
             .card { padding: 24px; }
 
-            /* Player bar: 2-row layout */
+            /* Player bar: stacked rows */
             #player-bar {
-                height: var(--player-height);
+                height: auto;
+                min-height: var(--player-height);
                 flex-direction: column;
-                padding: 8px 12px;
-                gap: 4px;
+                padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
+                gap: 6px;
                 align-items: stretch;
+                max-width: 100%;
+                overflow: hidden;
             }
 
             /* Row 1: cover + title + controls */
             .player-row-1 {
-                display: flex !important;
+                display: flex;
                 align-items: center;
                 gap: 10px;
                 width: 100%;
+                flex-shrink: 0;
             }
 
             .player-info {
@@ -242,10 +312,11 @@
 
             /* Row 2: seek bar full width */
             .player-row-2 {
-                display: flex !important;
+                display: flex;
                 flex-direction: column;
                 gap: 2px;
                 width: 100%;
+                flex: none;
             }
 
             .player-progress-container {
@@ -256,11 +327,12 @@
 
             /* Row 3: volume + speed side by side */
             .player-row-3 {
-                display: flex !important;
+                display: flex;
                 align-items: center;
                 justify-content: space-between;
                 width: 100%;
                 gap: 10px;
+                flex-shrink: 0;
             }
 
             .player-volume-container { width: auto; flex: 1; }
@@ -271,16 +343,23 @@
 
             /* Admin: reduce table font */
             .admin-table th, .admin-table td { font-size: 0.8rem; padding: 8px 4px; }
+
+            .mobile-nav-logo {
+                font-size: 0.95rem;
+                letter-spacing: 0.5px;
+                white-space: nowrap;
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                flex-shrink: 1;
+            }
+            .mobile-nav-actions { flex-shrink: 0; }
+
+            #view-library > header { display: none; }
         }
 
         /* Desktop: hide mobile nav */
         #mobile-nav { display: none; }
-    @media (max-width:600px){ :root{--player-height:160px;} #view-library > header > div{display:none;} #player-bar{height:auto;gap:6px;padding:8px 12px calc(10px + env(safe-area-inset-bottom));} }
-#app-view{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;}
-#app{height:100%;}
-#app-view{padding-bottom:0;}
-body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height) + env(safe-area-inset-bottom));}
-@media (max-width:600px){ #app{height:calc(100dvh - 44px);} #view-library > header{display:none;} }
         .offline-badge {
             position: absolute; top: 8px; right: 8px;
             background: #4caf50; color: white; font-size: 0.65rem;
@@ -434,17 +513,19 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
                  </div>
             </div>
 
+            <div class="track-table-wrap">
             <table>
                 <thead>
                     <tr>
                         <th width="50">#</th>
                         <th>Title</th>
-                        <th>Duration</th>
-                        <th>Stream</th>
+                        <th width="80">Duration</th>
+                        <th class="col-stream" width="120">Stream</th>
                     </tr>
                 </thead>
                 <tbody id="track-list-body"></tbody>
             </table>
+            </div>
 
              <div class="admin-tabs hidden" id="book-admin-controls">
                  <div style="padding-bottom:10px;">Admin Tools</div>
@@ -483,7 +564,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
     <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" x-webkit-airplay="allow" style="display:none;"></audio>
 
     <!-- Row 1: track info + controls (desktop: inline, mobile: first row) -->
-    <div class="player-row-1" style="display:contents;">
+    <div class="player-row-1">
         <div class="player-info">
             <img id="player-cover-thumb" class="player-cover-thumb" src="" alt="">
             <div class="player-track-info">
@@ -500,7 +581,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
     </div>
 
     <!-- Row 2: seek bar -->
-    <div class="player-row-2" style="display:contents;">
+    <div class="player-row-2">
         <div class="player-progress-container">
             <div class="player-time-row">
                 <span id="progress-text">0:00</span>
@@ -511,7 +592,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
     </div>
 
     <!-- Row 3: volume + speed -->
-    <div class="player-row-3" style="display:contents;">
+    <div class="player-row-3">
         <div class="player-volume-container">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="white" style="flex-shrink:0;"><path d="M3 9v6h4l5 5V4L7 9H3m13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
             <input type="range" id="volume-slider" min="0" max="1" step="0.05" value="1" style="width:70px;">
@@ -985,6 +1066,7 @@ async function renderTrackList() {
         tdDur.innerText = strDur;
 
         const tdStream = document.createElement('td');
+        tdStream.className = 'col-stream';
         tdStream.style.whiteSpace = 'nowrap';
         tdStream.style.color = 'var(--text-muted)';
         tdStream.style.fontSize = '0.85rem';
@@ -1485,15 +1567,9 @@ window.addEventListener('beforeunload', () => {
 
 <!-- fankhauser-ux-fixes -->
 <style>
-  /* Prevent any stray-wide element from forcing a shrink-to-fit zoom on mobile */
-  html, body { max-width: 100%; overflow-x: hidden; }
-  @media (max-width: 600px) {
-    #mobile-nav { min-width: 0; }
-    .mobile-nav-logo {
-      font-size: 0.95rem; letter-spacing: 0.5px; white-space: nowrap;
-      min-width: 0; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1;
-    }
-    .mobile-nav-actions { flex-shrink: 0; }
+  /* Belt-and-suspenders: nothing wider than the viewport on mobile */
+  img, video, svg, table, .books-grid, .book-detail-header, #player-bar, #mobile-nav {
+    max-width: 100%;
   }
 </style>
 <script>
