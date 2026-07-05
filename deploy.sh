@@ -1,21 +1,29 @@
 #!/usr/bin/env bash
 # deploy.sh - pull the latest code from GitHub and restart the app.
-# Usage:  bash /app/deploy.sh
+# Usage (as fankadmin):  bash /app/deploy.sh
+# Usage (as appuser / cron): same script, no sudo password needed.
 set -euo pipefail
 
 APP_DIR=/app
-RUN="sudo -u appuser"
+
+run_app() {
+  if [ "$(id -un)" = "appuser" ]; then
+    "$@"
+  else
+    sudo -u appuser "$@"
+  fi
+}
 
 echo "==> Pulling latest from origin/main..."
-$RUN git -C "$APP_DIR" pull --ff-only
+run_app git -C "$APP_DIR" pull --ff-only
 
 echo "==> Writing app version..."
-COMMIT=$($RUN git -C "$APP_DIR" rev-parse --short HEAD)
-COMMIT_FULL=$($RUN git -C "$APP_DIR" rev-parse HEAD)
-BRANCH=$($RUN git -C "$APP_DIR" rev-parse --abbrev-ref HEAD)
-PKG_VERSION=$($RUN node -p "require('$APP_DIR/package.json').version")
+COMMIT=$(run_app git -C "$APP_DIR" rev-parse --short HEAD)
+COMMIT_FULL=$(run_app git -C "$APP_DIR" rev-parse HEAD)
+BRANCH=$(run_app git -C "$APP_DIR" rev-parse --abbrev-ref HEAD)
+PKG_VERSION=$(run_app node -p "require('$APP_DIR/package.json').version")
 DEPLOYED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-$RUN tee "$APP_DIR/public/version.json" > /dev/null <<EOF
+VERSION_JSON=$(cat <<EOF
 {
   "version": "$PKG_VERSION",
   "commit": "$COMMIT",
@@ -24,15 +32,17 @@ $RUN tee "$APP_DIR/public/version.json" > /dev/null <<EOF
   "deployedAt": "$DEPLOYED_AT"
 }
 EOF
+)
+echo "$VERSION_JSON" | run_app tee "$APP_DIR/public/version.json" > /dev/null
 
 echo "==> App version: $PKG_VERSION @ $COMMIT ($DEPLOYED_AT)"
 
 echo "==> Installing dependencies (no-op if unchanged)..."
-$RUN npm --prefix "$APP_DIR" install --no-audit --no-fund
+run_app npm --prefix "$APP_DIR" install --no-audit --no-fund
 
 echo "==> Restarting app..."
-$RUN pm2 restart fankhauser-audio --update-env
+run_app pm2 restart fankhauser-audio --update-env
 
 echo "==> Recent logs:"
-$RUN pm2 logs fankhauser-audio --lines 12 --nostream
+run_app pm2 logs fankhauser-audio --lines 12 --nostream
 echo "==> Deploy complete."
