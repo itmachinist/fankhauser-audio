@@ -4,9 +4,16 @@
 set -euo pipefail
 
 APP_DIR=/app
+LOG_PREFIX="[auto-deploy $(date -u +"%Y-%m-%dT%H:%M:%SZ")]"
+
+log() { echo "$LOG_PREFIX $*"; }
+
 cd "$APP_DIR"
 
-git fetch origin main 2>&1
+if ! git fetch origin main 2>&1; then
+  log "ERROR: git fetch failed (SSH key, network, or git remote?)"
+  exit 1
+fi
 
 LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse origin/main)
@@ -15,5 +22,5 @@ if [ "$LOCAL" = "$REMOTE" ]; then
   exit 0
 fi
 
-echo "==> $(date -u +"%Y-%m-%dT%H:%M:%SZ") deploy needed: $LOCAL -> $REMOTE"
+log "deploy needed: $LOCAL -> $REMOTE"
 exec bash "$APP_DIR/deploy.sh"
