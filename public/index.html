@@ -1982,6 +1982,7 @@ window.addEventListener('pagehide', flushListeningState);
 (function () {
   var lastTrack = null;
   var lastStateHeal = 0;
+  var keepaliveTimer = null;
 
   function audioEl() { return document.getElementById('audio-player'); }
   function playBtn() { return document.getElementById('btn-play-pause'); }
@@ -2139,6 +2140,25 @@ window.addEventListener('pagehide', flushListeningState);
     syncPlaybackState();
   }
 
+  function startMediaKeepalive() {
+    if (keepaliveTimer) return;
+    keepaliveTimer = setInterval(function () {
+      var a = audioEl();
+      if (!a || a.paused || !a.src) return;
+      claimIOSPlayback();
+      bindMediaSessionHandlers();
+      updateMediaMetadata(currentTrack());
+      syncPositionState();
+      healPlaybackState();
+    }, 30000);
+  }
+
+  function stopMediaKeepalive() {
+    if (!keepaliveTimer) return;
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+
   window.__fankActivateMediaSession = activateMediaSession;
 
   window.addEventListener('DOMContentLoaded', function () {
@@ -2149,19 +2169,33 @@ window.addEventListener('pagehide', flushListeningState);
       a.addEventListener('play', function () {
         setMediaPlaying();
         setPlayUi(true);
+        startMediaKeepalive();
       });
       a.addEventListener('playing', function () {
         bindMediaSessionHandlers();
         setMediaPlaying();
         setPlayUi(true);
         syncPositionState();
+        startMediaKeepalive();
       });
       a.addEventListener('pause', function () {
         setMediaPaused();
         setPlayUi(false);
+        stopMediaKeepalive();
       });
-      a.addEventListener('ended', setMediaPaused);
-      a.addEventListener('waiting', setMediaPaused);
+      a.addEventListener('ended', function () {
+        setMediaPaused();
+        stopMediaKeepalive();
+      });
+      // Do NOT mark paused on waiting/stalled — HTTP streaming buffers while
+      // the user is still "playing". False paused state makes iOS drop our
+      // Now Playing card and hand controls to another app (e.g. YouTube).
+      a.addEventListener('waiting', function () {
+        if (!a.paused) healPlaybackState();
+      });
+      a.addEventListener('stalled', function () {
+        if (!a.paused) healPlaybackState();
+      });
 
       a.addEventListener('timeupdate', function () {
         syncPositionState();
@@ -2184,12 +2218,23 @@ window.addEventListener('pagehide', flushListeningState);
       }, true);
     }
 
-    // Do NOT auto-resume on visibility change — it fights user-initiated pause.
+    // Re-claim Now Playing when returning to the app (iOS often drops session in background).
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) return;
-      syncPlaybackState();
-      syncPositionState();
-      updateMediaMetadata(currentTrack());
+      var a = audioEl();
+      if (a && !a.paused && a.src) {
+        activateMediaSession(currentTrack());
+        startMediaKeepalive();
+      } else {
+        syncPlaybackState();
+        syncPositionState();
+        updateMediaMetadata(currentTrack());
+      }
+    });
+
+    window.addEventListener('pageshow', function () {
+      var a = audioEl();
+      if (a && !a.paused && a.src) activateMediaSession(currentTrack());
     });
 
     if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
