@@ -1,6 +1,6 @@
 {
   "name": "fankhauser-audio",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Self-hosted audiobook streaming application",
   "main": "server.js",
   "scripts": {

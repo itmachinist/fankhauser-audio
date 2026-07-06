@@ -780,47 +780,61 @@ const views = {
 };
 
 // --- API HELPER ---
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
 async function apiFetch(endpoint, method = 'GET', body = null, opts = {}) {
     const urlFull = endpoint.startsWith('http')
         ? endpoint
         : (endpoint.startsWith('/') ? endpoint : '/' + endpoint);
-    const silent = opts.silent !== false; // default: no blocking alert dialogs
+    const silent = opts.silent !== false;
+    const retries = opts.retries != null ? opts.retries : (method === 'GET' ? 2 : 0);
 
-    try {
-        const options = { method, headers: {} }; 
-        
-        if (body instanceof FormData) {
-            options.body = body;
-        } else if (body) {
-            options.headers['Content-Type'] = 'application/json';
-            options.body = JSON.stringify(body);
-        }
+    for (var attempt = 0; attempt <= retries; attempt++) {
+        try {
+            const options = { method, headers: {} };
 
-        const response = await fetch(urlFull, { ...options, credentials: 'include' });
-        
-        // Attempt to parse JSON even if status is not ok
-        const data = await response.json().catch(() => null);
-
-        if (!response.ok) {
-            if (response.status === 401) {
-                return { success: false, message: 'Unauthorized' };
+            if (body instanceof FormData) {
+                options.body = body;
+            } else if (body) {
+                options.headers['Content-Type'] = 'application/json';
+                options.body = JSON.stringify(body);
             }
-            console.warn(`Backend returned HTTP ${response.status}`, data);
-            if (!silent && response.status >= 502) {
-                showServerErrorBanner('Server temporarily unavailable (' + response.status + ').');
-            }
-            return data || { success: false, message: `HTTP Error: ${response.status}` };
-        }
 
-        hideServerErrorBanner();
-        return data;
-    } catch (err) {
-        console.error("Network failure:", endpoint, err);
-        if (!silent) {
-            showServerErrorBanner('Cannot reach the server. It may be restarting.');
+            const response = await fetch(urlFull, { ...options, credentials: 'include' });
+            const data = await response.json().catch(function () { return null; });
+
+            if (!response.ok) {
+                if (response.status === 401) {
+                    return { success: false, message: 'Unauthorized' };
+                }
+                // Retry gateway errors on GET (common on cold start / tunnel wake)
+                if (method === 'GET' && response.status >= 502 && attempt < retries) {
+                    await sleep(400 * (attempt + 1));
+                    continue;
+                }
+                console.warn('Backend returned HTTP ' + response.status, endpoint, data);
+                if (!silent && response.status >= 502) {
+                    showServerErrorBanner('Server temporarily unavailable (' + response.status + ').');
+                }
+                return data || { success: false, message: 'HTTP Error: ' + response.status };
+            }
+
+            hideServerErrorBanner();
+            return data;
+        } catch (err) {
+            console.warn('Network failure (attempt ' + (attempt + 1) + '/' + (retries + 1) + '):', endpoint, err);
+            if (attempt < retries) {
+                await sleep(400 * (attempt + 1));
+                continue;
+            }
+            if (!silent) {
+                showServerErrorBanner('Cannot reach the server. It may be restarting.');
+            }
+            return { success: false, message: 'Network error' };
         }
-        return { success: false, message: "Network error" };
     }
+
+    return { success: false, message: 'Network error' };
 }
 
 function showServerErrorBanner(msg) {
@@ -1123,7 +1137,7 @@ async function libraryLoad() {
     const grid = document.getElementById('books-grid');
     if(grid) grid.innerHTML = '<p style="color:var(--text-muted)">Loading...</p>';
 
-    const res = await apiFetch('/books', 'GET'); 
+    const res = await apiFetch('/books', 'GET');
     if(res && res.success && Array.isArray(res.books)) {
         grid.innerHTML = '';
         res.books.forEach(book => renderBookCard(book));
@@ -1131,7 +1145,8 @@ async function libraryLoad() {
         if(grid) grid.innerHTML = '<p style="color:var(--text-muted)">Failed to load library.</p>';
     }
     await renderContinueListening();
-    await maybeRestorePlayerOnLoad();
+    // Defer player restore so auth cookie + library are settled (avoids iOS startup race)
+    setTimeout(function () { maybeRestorePlayerOnLoad(); }, 800);
 }
 
 function renderBookCard(book) {
@@ -2562,7 +2577,7 @@ window.addEventListener('pagehide', flushListeningState);
       if (state.offlineMode || !navigator.onLine) {
         await libraryLoadOffline();
         await renderContinueListening();
-        await maybeRestorePlayerOnLoad();
+        setTimeout(function () { maybeRestorePlayerOnLoad(); }, 800);
         return;
       }
       await origLibraryLoad();
