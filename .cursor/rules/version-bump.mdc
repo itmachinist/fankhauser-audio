@@ -1,0 +1,11 @@
+---
+description: Bump app version on every code change so deploys are verifiable in the UI
+globs:
+alwaysApply: true
+---
+
+When you change application code (backend, frontend, schema, deploy scripts), bump the patch version in `package.json` by 0.0.1 (e.g. 1.0.1 → 1.0.2). Also update `public/version.json` `"version"` to match.
+
+The UI displays `v{version} · {commit}` from `/version.json` (written on deploy from `package.json`). The user relies on the version increment to confirm a push was deployed.
+
+Include the version bump in the same commit as the functional change, or immediately after in the same PR branch.
