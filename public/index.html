@@ -780,10 +780,11 @@ const views = {
 };
 
 // --- API HELPER ---
-async function apiFetch(endpoint, method = 'GET', body = null) {
+async function apiFetch(endpoint, method = 'GET', body = null, opts = {}) {
     const urlFull = endpoint.startsWith('http')
         ? endpoint
         : (endpoint.startsWith('/') ? endpoint : '/' + endpoint);
+    const silent = opts.silent !== false; // default: no blocking alert dialogs
 
     try {
         const options = { method, headers: {} }; 
@@ -805,14 +806,39 @@ async function apiFetch(endpoint, method = 'GET', body = null) {
                 return { success: false, message: 'Unauthorized' };
             }
             console.warn(`Backend returned HTTP ${response.status}`, data);
+            if (!silent && response.status >= 502) {
+                showServerErrorBanner('Server temporarily unavailable (' + response.status + ').');
+            }
             return data || { success: false, message: `HTTP Error: ${response.status}` };
         }
 
+        hideServerErrorBanner();
         return data;
     } catch (err) {
-        console.error("Hard network failure:", err);
-        alert("Cannot connect to the server. Check the console for details.");
+        console.error("Network failure:", endpoint, err);
+        if (!silent) {
+            showServerErrorBanner('Cannot reach the server. It may be restarting.');
+        }
         return { success: false, message: "Network error" };
+    }
+}
+
+function showServerErrorBanner(msg) {
+    var el = document.getElementById('offline-banner');
+    if (!el) return;
+    el.textContent = msg || 'Server unreachable.';
+    el.style.background = '#4a1a1a';
+    el.style.color = '#ff9999';
+    el.classList.remove('hidden');
+}
+
+function hideServerErrorBanner() {
+    var el = document.getElementById('offline-banner');
+    if (!el || state.offlineMode) return;
+    if (el.style.background === 'rgb(74, 26, 26)' || el.style.background === '#4a1a1a') {
+        el.classList.add('hidden');
+        el.style.background = '#2a3b55';
+        el.style.color = '#ffcc00';
     }
 }
 
@@ -1009,13 +1035,18 @@ const app = {
 async function authCheck() {
     try {
         const res = await apiFetch('/auth/me', 'GET');
-        if (res.success) {
+        if (res && res.success) {
+            hideServerErrorBanner();
             state.currentUser = { username: res.username, isAdmin: !!res.isAdmin };
             document.getElementById('user-display-name').innerText = res.username;
             const mun = document.getElementById('mobile-username'); if(mun) mun.textContent = res.username;
             const mab = document.getElementById('mobile-admin-btn'); if(mab && res.isAdmin) mab.classList.remove('hidden');
             document.getElementById('app-view').classList.remove('hidden');
             app.switchView('library');
+        } else if (res && res.message === 'Network error') {
+            showServerErrorBanner('Server unreachable — the app may be restarting.');
+            document.getElementById('app-view').classList.remove('hidden');
+            document.getElementById('view-login').classList.remove('hidden');
         } else {
             document.getElementById('app-view').classList.remove('hidden');
             document.getElementById('view-login').classList.remove('hidden');
@@ -1051,7 +1082,7 @@ function setupAuthForms() {
         e.preventDefault();
         const fd = new FormData(e.target);
         const body = { email: fd.get('email'), password: fd.get('password') };
-        const res = await apiFetch('/auth/login', 'POST', body);
+        const res = await apiFetch('/auth/login', 'POST', body, { silent: false });
         if(res && res.success) {
             state.currentUser = { username: res.username, isAdmin: !!res.isAdmin }; 
             if(document.getElementById('user-display-name')) document.getElementById('user-display-name').innerText = state.currentUser.username;

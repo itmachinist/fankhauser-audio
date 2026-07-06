@@ -30,6 +30,16 @@ sudo bash /app/scripts/install-auto-deploy-cron.sh
 bash /app/deploy.sh
 ```
 
+### Server down (502 / "Cannot connect")
+
+The site shell may load from cache while the Node app is dead. Restart:
+
+```bash
+bash /app/scripts/restart-app.sh
+```
+
+If restart fails, check logs: `sudo -u appuser pm2 logs fankhauser-audio --lines 50`
+
 ## If you are in a cloud/local clone (not SSH to the server)
 
 You **cannot** reach the production server. Do not claim you checked it. Tell the user to use **Remote SSH → open `/app` → new Agent chat there**.
