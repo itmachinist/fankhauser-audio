@@ -1,0 +1,55 @@
+---
+description: Server deploy troubleshooting — use when working on /app via SSH or when user asks about deploy/cron/version
+globs:
+alwaysApply: true
+---
+
+# Fankhauser Audio — server ops
+
+## Where you are
+
+- **Remote SSH to `/app`** = you CAN run commands on the production server. Use the integrated terminal.
+- **Cloud agent / GitHub clone** = you CANNOT reach the home server. Do not claim you checked the server.
+
+## "Good" deploy means ALL of these
+
+1. `cat /app/public/version.json` — version matches `package.json` on **origin/main** (not just "file exists")
+2. `git -C /app fetch origin main && git -C /app rev-parse HEAD origin/main` — HEAD **equals** origin/main
+3. Cron runs as **appuser** via `/etc/cron.d/fankhauser-auto-deploy` (NOT fankadmin with sudo)
+4. `/home/appuser/deploy.log` shows recent successful runs if auto-deploy is enabled
+
+**v1.0.0 on server while GitHub main is v1.0.1 = NOT good.** Server is behind; run `bash /app/deploy.sh`.
+
+## Diagnostic command (prefer this)
+
+```bash
+bash /app/scripts/check-deploy-status.sh
+```
+
+If missing, run manually:
+
+```bash
+bash /app/deploy.sh
+cat /app/public/version.json
+git -C /app fetch origin main
+git -C /app log --oneline HEAD..origin/main | head -5
+cat /etc/cron.d/fankhauser-auto-deploy 2>/dev/null || echo "cron not installed"
+```
+
+## Fix auto-deploy (one-time)
+
+```bash
+sudo bash /app/scripts/install-auto-deploy-cron.sh
+```
+
+Or if script missing:
+
+```bash
+echo 'SHELL=/bin/bash
+*/5 * * * * appuser flock -n /tmp/fankhauser-deploy.lock /app/scripts/auto-deploy.sh >> /home/appuser/deploy.log 2>&1' | sudo tee /etc/cron.d/fankhauser-auto-deploy
+```
+
+## Users
+
+- `fankadmin` — SSH login, can run `bash /app/deploy.sh` (uses sudo internally)
+- `appuser` — runs the Node app and pm2; cron must run as this user
