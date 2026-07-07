@@ -4,8 +4,19 @@ globs:
 alwaysApply: true
 ---
 
-When you change application code (backend, frontend, schema, deploy scripts), bump the patch version in `package.json` by 0.0.1 (e.g. 1.0.1 → 1.0.2). Also update `public/version.json` `"version"` to match.
+## NON-NEGOTIABLE: bump patch version on every change to main
 
-The UI displays `v{version} · {commit}` from `/version.json` (written on deploy from `package.json`). The user relies on the version increment to confirm a push was deployed.
+When you change **anything** that gets deployed (backend, frontend, schema, deploy scripts, CI, README with ops changes), bump the patch version in `package.json` by **0.0.1** (e.g. `1.0.10` → `1.0.11`). Also set `public/version.json` `"version"` to the same value.
 
-Include the version bump in the same commit as the functional change, or immediately after in the same PR branch.
+The UI shows `v{version} · {commit}` from `/version.json` (written on deploy from `package.json`). **The user uses the version number to confirm a deploy landed.** If you merge without bumping, they cannot tell.
+
+### Rules
+
+1. **Same commit** as the functional change (preferred), or immediate follow-up commit on the same PR branch — never merge to main without a bump.
+2. **Every PR** that touches deployable code gets a bump, even small fixes.
+3. **Never** say "all good" on deploy checks based only on commit hash if `package.json` version is stale.
+4. After merging multiple PRs in one session, each PR should have incremented the version; if you discover missed bumps, catch up in one commit (do not skip numbers).
+
+### Verify after deploy
+
+User checks the app sidebar: `v1.0.x · <commit>`. The `x` must be higher than before the change.

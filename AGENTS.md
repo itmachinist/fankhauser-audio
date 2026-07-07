@@ -43,3 +43,7 @@ If restart fails, check logs: `sudo -u appuser pm2 logs fankhauser-audio --lines
 ## If you are in a cloud/local clone (not SSH to the server)
 
 You **cannot** reach the production server. Do not claim you checked it. Tell the user to use **Remote SSH → open `/app` → new Agent chat there**.
+
+## Versioning (every merge)
+
+Every PR that changes deployable code **must** bump `package.json` patch version and `public/version.json`. The user confirms deploys by seeing `v1.0.x` increase in the app sidebar. **Never merge without a bump.** See `.cursor/rules/version-bump.mdc`.
