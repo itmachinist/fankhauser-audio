@@ -2281,18 +2281,29 @@ window.addEventListener('pagehide', flushListeningState);
   function mediaPlay() {
     var a = audioEl();
     if (!a || !a.src) return;
-    if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
+    var hasMeta = a.readyState >= 1;
+    if (typeof state !== 'undefined' && !state.isLoadedMetadata && !hasMeta) return;
     claimIOSPlayback();
+    activateMediaSession(currentTrack());
     var p = a.play();
     if (p && p.then) {
       p.then(function () {
         setMediaPlaying();
         setPlayUi(true);
         syncPositionState();
-      }).catch(function (e) { console.error('Play failed', e); });
+        startMediaKeepalive();
+      }).catch(function (e) {
+        console.error('Play failed', e);
+        setMediaPaused();
+        setPlayUi(false);
+        bindMediaSessionHandlers();
+        updateMediaMetadata(currentTrack());
+        syncPositionState();
+      });
     } else {
       setMediaPlaying();
       setPlayUi(true);
+      startMediaKeepalive();
     }
   }
 
@@ -2320,6 +2331,7 @@ window.addEventListener('pagehide', flushListeningState);
         mediaPause();
         return;
       }
+      activateMediaSession(currentTrack());
       mediaPlay();
     });
 
@@ -2356,7 +2368,7 @@ window.addEventListener('pagehide', flushListeningState);
     if (keepaliveTimer) return;
     keepaliveTimer = setInterval(function () {
       var a = audioEl();
-      if (!a || a.paused || !a.src) return;
+      if (!a || !a.src) return;
       claimIOSPlayback();
       bindMediaSessionHandlers();
       updateMediaMetadata(currentTrack());
@@ -2369,6 +2381,20 @@ window.addEventListener('pagehide', flushListeningState);
     if (!keepaliveTimer) return;
     clearInterval(keepaliveTimer);
     keepaliveTimer = null;
+  }
+
+  /** Keep lock-screen / control-center handlers alive while paused with a track loaded. */
+  function maintainPausedSession() {
+    var a = audioEl();
+    if (!a || !a.src) {
+      stopMediaKeepalive();
+      return;
+    }
+    bindMediaSessionHandlers();
+    updateMediaMetadata(currentTrack());
+    syncPositionState();
+    setMediaPaused();
+    startMediaKeepalive();
   }
 
   window.__fankActivateMediaSession = activateMediaSession;
@@ -2393,7 +2419,7 @@ window.addEventListener('pagehide', flushListeningState);
       a.addEventListener('pause', function () {
         setMediaPaused();
         setPlayUi(false);
-        stopMediaKeepalive();
+        maintainPausedSession();
       });
       a.addEventListener('ended', function () {
         setMediaPaused();
@@ -2430,23 +2456,32 @@ window.addEventListener('pagehide', flushListeningState);
       }, true);
     }
 
-    // Re-claim Now Playing when returning to the app (iOS often drops session in background).
+    // Refresh session when backgrounded (paused or playing) so control-center play works.
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden) return;
       var a = audioEl();
-      if (a && !a.paused && a.src) {
+      if (!a || !a.src) return;
+      if (document.hidden) {
+        bindMediaSessionHandlers();
+        updateMediaMetadata(currentTrack());
+        syncPositionState();
+        healPlaybackState();
+        if (!a.paused) startMediaKeepalive();
+        else maintainPausedSession();
+        return;
+      }
+      if (!a.paused) {
         activateMediaSession(currentTrack());
         startMediaKeepalive();
       } else {
-        syncPlaybackState();
-        syncPositionState();
-        updateMediaMetadata(currentTrack());
+        maintainPausedSession();
       }
     });
 
     window.addEventListener('pageshow', function () {
       var a = audioEl();
-      if (a && !a.paused && a.src) activateMediaSession(currentTrack());
+      if (!a || !a.src) return;
+      if (!a.paused) activateMediaSession(currentTrack());
+      else maintainPausedSession();
     });
 
     if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
