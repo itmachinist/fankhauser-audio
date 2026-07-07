@@ -93,6 +93,25 @@
         .card-title { font-weight: 600; margin-bottom: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .card-author { color: var(--text-muted); font-size: 0.9rem; }
 
+        /* Continue Listening */
+        .continue-listening-card {
+            display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+            background: rgba(233, 69, 96, 0.12); border: 1px solid rgba(233, 69, 96, 0.35);
+            border-radius: 10px; padding: 16px 18px; margin-bottom: 24px;
+        }
+        .continue-listening-card .continue-cover {
+            width: 64px; height: 64px; border-radius: 6px; object-fit: cover;
+            background: #0b1426; flex-shrink: 0;
+        }
+        .continue-listening-card .continue-meta { flex: 1; min-width: 180px; }
+        .continue-listening-card .continue-label {
+            font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em;
+            color: var(--accent); font-weight: 700; margin-bottom: 4px;
+        }
+        .continue-listening-card .continue-book { font-weight: 600; margin-bottom: 2px; }
+        .continue-listening-card .continue-track { color: var(--text-muted); font-size: 0.9rem; }
+        .continue-listening-card .continue-actions { display: flex; gap: 10px; flex-shrink: 0; }
+
         /* Book Detail */
         .book-detail-header { display: flex; gap: 40px; margin-bottom: 30px; padding-bottom: 20px; border-bottom: 1px solid var(--border-color); align-items: center;}
         .detail-cover { width: 300px; height: 300px; object-fit: cover; border-radius: 4px; background: #0b1426; }
@@ -294,6 +313,14 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
         .offline-book-row .meta { flex: 1; min-width: 0; }
         .offline-book-row .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .offline-book-row .sub { color: var(--text-muted); font-size: 0.8rem; }
+        #app-version {
+            font-size: 0.72rem;
+            color: var(--text-muted);
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            opacity: 0.85;
+        }
+        #sidebar-version { margin-top: auto; padding-top: 16px; }
 </style>
     <script src="/offline.js"></script>
 </head>
@@ -301,7 +328,10 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
 
 <!-- Mobile top nav (hidden on desktop) -->
 <div id="mobile-nav">
-    <span class="mobile-nav-logo">Fankhauser Audio</span>
+    <div style="display:flex;flex-direction:column;min-width:0;">
+        <span class="mobile-nav-logo">Fankhauser Audio</span>
+        <span id="app-version-mobile" class="hidden" style="font-size:0.65rem;color:var(--text-muted);font-variant-numeric:tabular-nums;"></span>
+    </div>
     <div class="mobile-nav-actions">
         <span id="mobile-username" style="font-size:0.85rem;color:var(--text-muted);"></span>
         <button id="mobile-admin-btn" class="btn-small hidden" onclick="app.switchView('admin')">Admin</button>
@@ -314,6 +344,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
         <div class="logo">Fankhauser Audio</div>
         <div id="auth-view-container" style="width:100%; height:100%; display:flex; flex-direction:column; justify-content:center; padding:40px;">
         </div>
+        <div id="sidebar-version" class="hidden"><span id="app-version"></span></div>
     </nav>
 
     <main id="app-view" class="hidden">
@@ -372,6 +403,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
             <header style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 30px;">
                 <h1>Library</h1>
                 <div style="display:flex; gap: 15px; align-items:center;">
+                    <span id="app-version-header" class="hidden"></span>
                     <span id="user-display-name" style="font-weight:600;">User</span>
                     <button id="btn-admin-toggle-nav" class="btn-small">Admin</button>
                     <button id="btn-logout" class="btn-small btn-danger">Logout</button>
@@ -387,6 +419,19 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
                 </div>
                 <div id="offline-books-list"></div>
                 <button id="btn-purge-all-offline" type="button" class="btn-small btn-danger" style="margin-top:12px;">Remove all downloads</button>
+            </div>
+
+            <div id="continue-listening" class="continue-listening-card hidden">
+                <img id="continue-cover" class="continue-cover" src="" alt="">
+                <div class="continue-meta">
+                    <div class="continue-label">Continue listening</div>
+                    <div id="continue-book" class="continue-book"></div>
+                    <div id="continue-track" class="continue-track"></div>
+                </div>
+                <div class="continue-actions">
+                    <button id="btn-continue-play" type="button" class="btn-primary btn-small">Resume</button>
+                    <button id="btn-continue-open" type="button" class="btn-small">Open book</button>
+                </div>
             </div>
 
             <div id="books-grid" class="books-grid"></div>
@@ -427,6 +472,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
                         <th width="50">#</th>
                         <th>Title</th>
                         <th>Duration</th>
+                        <th>Stream</th>
                     </tr>
                 </thead>
                 <tbody id="track-list-body"></tbody>
@@ -466,7 +512,7 @@ body:has(#player-bar.visible) #app-view{padding-bottom:calc(var(--player-height)
 </div>
 
 <div id="player-bar">
-    <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" style="display:none;"></audio>
+    <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" x-webkit-airplay="allow" style="display:none;"></audio>
 
     <!-- Row 1: track info + controls (desktop: inline, mobile: first row) -->
     <div class="player-row-1" style="display:contents;">
@@ -542,6 +588,188 @@ const state = {
     offlineMode: false
 };
 
+var LISTENING_SESSION_KEY = 'fankhauser_listening_session';
+var SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+var PLAYER_RESTORE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+var playerRestoredThisLoad = false;
+var continueListeningData = null;
+
+function loadListeningSessionRaw() {
+    try {
+        var raw = localStorage.getItem(LISTENING_SESSION_KEY);
+        return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+}
+
+function loadListeningSession() {
+    var s = loadListeningSessionRaw();
+    if (!s || !state.currentUser) return null;
+    if (!state.offlineMode && s.username !== state.currentUser.username) return null;
+    if (!s.updatedAt || (Date.now() - s.updatedAt) > SESSION_MAX_AGE_MS) return null;
+    if (!s.trackId || s.positionSeconds <= 0) return null;
+    return s;
+}
+
+function saveListeningSession(partial) {
+    if (!state.currentUser || !state.currentTrackId) return;
+    var audio = document.getElementById('audio-player');
+    var existing = loadListeningSessionRaw();
+    var session = {
+        username: state.currentUser.username,
+        bookId: state.currentBookId,
+        trackId: state.currentTrackId,
+        positionSeconds: audio ? Math.floor(audio.currentTime) : 0,
+        wasPlaying: state.playing,
+        updatedAt: Date.now()
+    };
+    if (existing && existing.username === state.currentUser.username) {
+        if (existing.bookTitle) session.bookTitle = existing.bookTitle;
+        if (existing.trackTitle) session.trackTitle = existing.trackTitle;
+        if (existing.coverPath) session.coverPath = existing.coverPath;
+    }
+    if (partial) {
+        Object.keys(partial).forEach(function (k) { session[k] = partial[k]; });
+    }
+    if (session.positionSeconds <= 0) return;
+    try { localStorage.setItem(LISTENING_SESSION_KEY, JSON.stringify(session)); } catch (e) {}
+}
+
+function clearListeningSession() {
+    try { localStorage.removeItem(LISTENING_SESSION_KEY); } catch (e) {}
+}
+
+function normalizeContinueData(raw, source) {
+    if (!raw) return null;
+    var bookId = raw.book_id != null ? raw.book_id : raw.bookId;
+    var trackId = raw.track_id != null ? raw.track_id : raw.trackId;
+    var position = raw.position_seconds != null ? raw.position_seconds : raw.positionSeconds;
+    if (!bookId || !trackId || !position || position <= 0) return null;
+    return {
+        source: source,
+        bookId: bookId,
+        trackId: trackId,
+        positionSeconds: position,
+        bookTitle: raw.book_title || raw.bookTitle || 'Unknown book',
+        bookAuthor: raw.book_author || raw.bookAuthor || '',
+        trackTitle: raw.track_title || raw.trackTitle || 'Track',
+        coverPath: raw.cover_image_path || raw.coverPath || '',
+        wasPlaying: !!raw.wasPlaying,
+        updatedAt: raw.last_updated ? new Date(raw.last_updated).getTime() : (raw.updatedAt || 0)
+    };
+}
+
+async function fetchRecentProgress() {
+    if (!navigator.onLine || state.offlineMode) return null;
+    var res = await apiFetch('/api/progress/recent', 'GET');
+    if (res && res.success && res.track_id && res.position_seconds > 0) return res;
+    return null;
+}
+
+async function getContinueListeningData() {
+    var local = loadListeningSession();
+    var remote = await fetchRecentProgress();
+    var localNorm = local ? normalizeContinueData(local, 'local') : null;
+    var remoteNorm = remote ? normalizeContinueData(remote, 'remote') : null;
+    if (remoteNorm && localNorm) {
+        var picked = remoteNorm.updatedAt >= localNorm.updatedAt ? remoteNorm : localNorm;
+        if (Math.abs(remoteNorm.updatedAt - localNorm.updatedAt) < 5 * 60 * 1000) {
+            picked.wasPlaying = localNorm.wasPlaying;
+        }
+        return picked;
+    }
+    return remoteNorm || localNorm;
+}
+
+async function restoreListeningSession(data, autoPlay) {
+    if (!data) return false;
+    var bookId = data.bookId;
+    var trackId = data.trackId;
+    var position = data.positionSeconds;
+    var shouldPlay = autoPlay !== undefined ? autoPlay : !!data.wasPlaying;
+    var tracks = [];
+
+    if (state.offlineMode && window.FankOffline) {
+        var offlineBook = await FankOffline.getBook(bookId);
+        if (!offlineBook) return false;
+        tracks = offlineBook.tracks || [];
+    } else {
+        var res = await apiFetch('/books/' + bookId, 'GET');
+        if (!res || !res.success || !res.book) return false;
+        tracks = res.book.tracks || [];
+    }
+
+    state.currentBookId = bookId;
+    state.tracksList = tracks;
+    var idx = tracks.findIndex(function (t) { return t.id === trackId; });
+    if (idx < 0) return false;
+
+    await app.playTrack(tracks[idx], idx, position, shouldPlay);
+    return true;
+}
+
+async function renderContinueListening() {
+    var card = document.getElementById('continue-listening');
+    if (!card || !state.currentUser) return;
+
+    continueListeningData = await getContinueListeningData();
+    if (!continueListeningData) {
+        card.classList.add('hidden');
+        return;
+    }
+
+    var cover = document.getElementById('continue-cover');
+    var bookEl = document.getElementById('continue-book');
+    var trackEl = document.getElementById('continue-track');
+    var playBtn = document.getElementById('btn-continue-play');
+    var openBtn = document.getElementById('btn-continue-open');
+
+    if (cover) {
+        cover.src = continueListeningData.coverPath ? '/' + continueListeningData.coverPath : '';
+        cover.style.display = continueListeningData.coverPath ? '' : 'none';
+    }
+    if (bookEl) bookEl.textContent = continueListeningData.bookTitle;
+    if (trackEl) {
+        trackEl.textContent = continueListeningData.trackTitle + ' — ' + formatSeconds(continueListeningData.positionSeconds);
+    }
+    if (playBtn) {
+        playBtn.textContent = continueListeningData.wasPlaying ? 'Resume' : 'Play';
+        playBtn.onclick = async function () {
+            await restoreListeningSession(continueListeningData, true);
+        };
+    }
+    if (openBtn) {
+        openBtn.onclick = function () {
+            state.currentBookId = continueListeningData.bookId;
+            app.switchView('bookDetail');
+        };
+    }
+
+    card.classList.remove('hidden');
+}
+
+async function maybeRestorePlayerOnLoad() {
+    if (playerRestoredThisLoad || state.currentTrackId || !state.currentUser) return;
+    var data = continueListeningData || await getContinueListeningData();
+    if (!data) return;
+    if (!data.updatedAt || (Date.now() - data.updatedAt) > PLAYER_RESTORE_MAX_AGE_MS) return;
+    playerRestoredThisLoad = true;
+    await restoreListeningSession(data, false);
+}
+
+function flushListeningState() {
+    saveListeningSession();
+    var audio = document.getElementById('audio-player');
+    if (!state.currentTrackId || !audio || audio.currentTime <= 0) return;
+    var pos = Math.floor(audio.currentTime);
+    if (window.FankOffline) {
+        FankOffline.saveProgress(state.currentTrackId, pos);
+    }
+    if (navigator.onLine) {
+        navigator.sendBeacon('/api/progress/' + state.currentTrackId,
+            new Blob([JSON.stringify({ position_seconds: pos })], { type: 'application/json' }));
+    }
+}
+
 // --- DOM ELEMENTS ---
 const views = {
     login: document.getElementById('view-login'),
@@ -552,39 +780,79 @@ const views = {
 };
 
 // --- API HELPER ---
-async function apiFetch(endpoint, method = 'GET', body = null) {
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+async function apiFetch(endpoint, method = 'GET', body = null, opts = {}) {
     const urlFull = endpoint.startsWith('http')
         ? endpoint
         : (endpoint.startsWith('/') ? endpoint : '/' + endpoint);
+    const silent = opts.silent !== false;
+    const retries = opts.retries != null ? opts.retries : (method === 'GET' ? 2 : 0);
 
-    try {
-        const options = { method, headers: {} }; 
-        
-        if (body instanceof FormData) {
-            options.body = body;
-        } else if (body) {
-            options.headers['Content-Type'] = 'application/json';
-            options.body = JSON.stringify(body);
-        }
+    for (var attempt = 0; attempt <= retries; attempt++) {
+        try {
+            const options = { method, headers: {} };
 
-        const response = await fetch(urlFull, { ...options, credentials: 'include' });
-        
-        // Attempt to parse JSON even if status is not ok
-        const data = await response.json().catch(() => null);
-
-        if (!response.ok) {
-            if (response.status === 401) {
-                return { success: false, message: 'Unauthorized' };
+            if (body instanceof FormData) {
+                options.body = body;
+            } else if (body) {
+                options.headers['Content-Type'] = 'application/json';
+                options.body = JSON.stringify(body);
             }
-            console.warn(`Backend returned HTTP ${response.status}`, data);
-            return data || { success: false, message: `HTTP Error: ${response.status}` };
-        }
 
-        return data;
-    } catch (err) {
-        console.error("Hard network failure:", err);
-        alert("Cannot connect to the server. Check the console for details.");
-        return { success: false, message: "Network error" };
+            const response = await fetch(urlFull, { ...options, credentials: 'include' });
+            const data = await response.json().catch(function () { return null; });
+
+            if (!response.ok) {
+                if (response.status === 401) {
+                    return { success: false, message: 'Unauthorized' };
+                }
+                // Retry gateway errors on GET (common on cold start / tunnel wake)
+                if (method === 'GET' && response.status >= 502 && attempt < retries) {
+                    await sleep(400 * (attempt + 1));
+                    continue;
+                }
+                console.warn('Backend returned HTTP ' + response.status, endpoint, data);
+                if (!silent && response.status >= 502) {
+                    showServerErrorBanner('Server temporarily unavailable (' + response.status + ').');
+                }
+                return data || { success: false, message: 'HTTP Error: ' + response.status };
+            }
+
+            hideServerErrorBanner();
+            return data;
+        } catch (err) {
+            console.warn('Network failure (attempt ' + (attempt + 1) + '/' + (retries + 1) + '):', endpoint, err);
+            if (attempt < retries) {
+                await sleep(400 * (attempt + 1));
+                continue;
+            }
+            if (!silent) {
+                showServerErrorBanner('Cannot reach the server. It may be restarting.');
+            }
+            return { success: false, message: 'Network error' };
+        }
+    }
+
+    return { success: false, message: 'Network error' };
+}
+
+function showServerErrorBanner(msg) {
+    var el = document.getElementById('offline-banner');
+    if (!el) return;
+    el.textContent = msg || 'Server unreachable.';
+    el.style.background = '#4a1a1a';
+    el.style.color = '#ff9999';
+    el.classList.remove('hidden');
+}
+
+function hideServerErrorBanner() {
+    var el = document.getElementById('offline-banner');
+    if (!el || state.offlineMode) return;
+    if (el.style.background === 'rgb(74, 26, 26)' || el.style.background === '#4a1a1a') {
+        el.classList.add('hidden');
+        el.style.background = '#2a3b55';
+        el.style.color = '#ffcc00';
     }
 }
 
@@ -661,7 +929,8 @@ const app = {
         if(tab === 'books') loadAdminBooks();
     },
 
-    playTrack: async (track, index, startPosition = null) => {
+    playTrack: async (track, index, startPosition = null, autoPlay = undefined) => {
+        if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
         state.currentTrackId = track.id;
         state.tracksList = track.track_list || state.tracksList || []; 
         state.isLoadedMetadata = false;
@@ -690,20 +959,28 @@ const app = {
         
         state.isLoadedMetadata = true;
         
-        // Seek to startPosition if provided (from resume button), else fetch saved progress
+        let seekTo = 0;
         if (startPosition !== null && startPosition > 0) {
-            audio.currentTime = startPosition;
-            audio.play().catch(e => console.error('Play failed', e));
-            state.playing = true;
-            document.getElementById('btn-play-pause').innerText = '⏸';
+            seekTo = startPosition;
         } else {
             const progRes = await apiFetch(`/api/progress/${track.id}`, 'GET');
             if (progRes && progRes.success && progRes.position_seconds > 0) {
-                audio.currentTime = progRes.position_seconds;
+                seekTo = progRes.position_seconds;
             } else if (window.FankOffline) {
                 const localPos = await FankOffline.getProgress(track.id);
-                if (localPos > 0) audio.currentTime = localPos;
+                if (localPos > 0) seekTo = localPos;
             }
+        }
+        if (seekTo > 0) audio.currentTime = seekTo;
+
+        const shouldAutoPlay = autoPlay !== undefined
+            ? autoPlay
+            : (startPosition !== null && startPosition > 0);
+
+        if (shouldAutoPlay) {
+            audio.play().catch(e => console.error('Play failed', e));
+            state.playing = true;
+            document.getElementById('btn-play-pause').innerText = '⏸';
         }
 
         if(document.getElementById('player-bar')) {
@@ -711,6 +988,16 @@ const app = {
         }
 
         updateActiveTrackRow(index || 0);
+
+        var bookTitle = state.currentBookId ? await getBookTitle(state.currentBookId) : '';
+        var coverPath = (window.bookMetaCache && state.currentBookId && window.bookMetaCache[state.currentBookId])
+            ? window.bookMetaCache[state.currentBookId].coverPath : '';
+        saveListeningSession({
+            bookTitle: bookTitle,
+            trackTitle: track.title,
+            coverPath: coverPath,
+            wasPlaying: state.playing
+        });
     },
 
     togglePlay: () => {
@@ -726,6 +1013,7 @@ const app = {
             audio.pause();
             btn.innerText = "▶";
         }
+        saveListeningSession({ wasPlaying: state.playing });
     },
 
     prevTrack: () => {
@@ -761,13 +1049,18 @@ const app = {
 async function authCheck() {
     try {
         const res = await apiFetch('/auth/me', 'GET');
-        if (res.success) {
+        if (res && res.success) {
+            hideServerErrorBanner();
             state.currentUser = { username: res.username, isAdmin: !!res.isAdmin };
             document.getElementById('user-display-name').innerText = res.username;
             const mun = document.getElementById('mobile-username'); if(mun) mun.textContent = res.username;
             const mab = document.getElementById('mobile-admin-btn'); if(mab && res.isAdmin) mab.classList.remove('hidden');
             document.getElementById('app-view').classList.remove('hidden');
             app.switchView('library');
+        } else if (res && res.message === 'Network error') {
+            showServerErrorBanner('Server unreachable — the app may be restarting.');
+            document.getElementById('app-view').classList.remove('hidden');
+            document.getElementById('view-login').classList.remove('hidden');
         } else {
             document.getElementById('app-view').classList.remove('hidden');
             document.getElementById('view-login').classList.remove('hidden');
@@ -780,6 +1073,7 @@ async function authCheck() {
 
 function logout() {
     apiFetch('/auth/logout', 'POST').then(() => {
+        clearListeningSession();
         state.currentUser = null;
         ['view-library','view-book-detail','view-admin'].forEach(id => {
             const el = document.getElementById(id);
@@ -802,7 +1096,7 @@ function setupAuthForms() {
         e.preventDefault();
         const fd = new FormData(e.target);
         const body = { email: fd.get('email'), password: fd.get('password') };
-        const res = await apiFetch('/auth/login', 'POST', body);
+        const res = await apiFetch('/auth/login', 'POST', body, { silent: false });
         if(res && res.success) {
             state.currentUser = { username: res.username, isAdmin: !!res.isAdmin }; 
             if(document.getElementById('user-display-name')) document.getElementById('user-display-name').innerText = state.currentUser.username;
@@ -843,13 +1137,16 @@ async function libraryLoad() {
     const grid = document.getElementById('books-grid');
     if(grid) grid.innerHTML = '<p style="color:var(--text-muted)">Loading...</p>';
 
-    const res = await apiFetch('/books', 'GET'); 
+    const res = await apiFetch('/books', 'GET');
     if(res && res.success && Array.isArray(res.books)) {
         grid.innerHTML = '';
         res.books.forEach(book => renderBookCard(book));
     } else {
         if(grid) grid.innerHTML = '<p style="color:var(--text-muted)">Failed to load library.</p>';
     }
+    await renderContinueListening();
+    // Defer player restore so auth cookie + library are settled (avoids iOS startup race)
+    setTimeout(function () { maybeRestorePlayerOnLoad(); }, 800);
 }
 
 function renderBookCard(book) {
@@ -969,13 +1266,41 @@ async function renderTrackList() {
 
         tdDur.innerText = strDur;
 
+        const tdStream = document.createElement('td');
+        tdStream.style.whiteSpace = 'nowrap';
+        tdStream.style.color = 'var(--text-muted)';
+        tdStream.style.fontSize = '0.85rem';
+        tdStream.innerText = formatTrackStream(track);
+
         tr.appendChild(tdNum);
         tr.appendChild(tdTitle);
         tr.appendChild(tdDur);
+        tr.appendChild(tdStream);
         
         tr.onclick = () => app.playTrack(track, idx);
         tbody.appendChild(tr);
     });
+}
+
+function formatFileBytes(n) {
+    if (!n) return '';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    let v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+}
+
+function formatTrackStream(track) {
+    const parts = [];
+    if (track.file_size_bytes) parts.push(formatFileBytes(track.file_size_bytes));
+    if (track.audio_bitrate) {
+        parts.push(track.audio_bitrate + 'k');
+        parts.push('~' + formatFileBytes(Math.round(track.audio_bitrate * 1000 / 8 * 3600)) + '/hr');
+    } else if (track.audio_codec) {
+        parts.push(String(track.audio_codec).toUpperCase());
+    }
+    return parts.length ? parts.join(' · ') : '—';
 }
 
 function updateActiveTrackRow(idx) {
@@ -985,12 +1310,15 @@ function updateActiveTrackRow(idx) {
 }
 
 async function getBookTitle(bookId) {
-     if(!window.bookTitleCache) window.bookTitleCache = {};
-     if(window.bookTitleCache[bookId]) return window.bookTitleCache[bookId];
+     if(!window.bookMetaCache) window.bookMetaCache = {};
+     if(window.bookMetaCache[bookId]) return window.bookMetaCache[bookId].title;
      
      const res = await apiFetch(`/books/${bookId}`, 'GET');
      if(res && res.success && res.book) {
-         window.bookTitleCache[bookId] = res.book.title;
+         window.bookMetaCache[bookId] = {
+             title: res.book.title,
+             coverPath: res.book.cover_image_path || ''
+         };
          return res.book.title;
      }
      return "Unknown";
@@ -1359,6 +1687,7 @@ function initPlayerUI() {
                     .then(r => { if (!r || !r.success) console.warn('Progress save failed:', r); })
                     .catch(e => console.error('Progress save error:', e));
             }
+            saveListeningSession({ positionSeconds: pos, wasPlaying: state.playing });
         }
     }
 
@@ -1387,14 +1716,8 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 // Save progress when leaving page
-window.addEventListener('beforeunload', () => {
-    const audio = document.getElementById('audio-player');
-    if (state.currentTrackId && audio && audio.currentTime > 0) {
-        navigator.sendBeacon(`/api/progress/${state.currentTrackId}`,
-            new Blob([JSON.stringify({ position_seconds: Math.floor(audio.currentTime) })],
-            { type: 'application/json' }));
-    }
-});
+window.addEventListener('beforeunload', flushListeningState);
+window.addEventListener('pagehide', flushListeningState);
 </script>
 <script>
 /* Fankhauser Audio - persistent playback speed (per-device, via localStorage) */
@@ -1546,7 +1869,7 @@ window.addEventListener('beforeunload', () => {
           var chRow = document.createElement('tr');
           chRow.className = 'chapter-row';
           var td = document.createElement('td');
-          td.colSpan = 3;
+          td.colSpan = 4;
 
           var toggle = document.createElement('div');
           toggle.className = 'chapter-toggle';
@@ -1694,36 +2017,70 @@ window.addEventListener('beforeunload', () => {
 
 <!-- fankhauser-media-session -->
 <script>
-/* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS */
+/* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS
+ *
+ * iOS uses two different remote-control paths:
+ * - Lock screen: explicit Play and Pause buttons -> pause handler
+ * - Bluetooth: usually ONE button that TOGGLES based on playbackState
+ *   If playbackState says "paused" while audio is playing, BT sends "play"
+ *   (no-op) instead of pause — exactly "play works, pause doesn't".
+ */
 (function () {
+  var lastTrack = null;
+  var lastStateHeal = 0;
+  var keepaliveTimer = null;
+
   function audioEl() { return document.getElementById('audio-player'); }
   function playBtn() { return document.getElementById('btn-play-pause'); }
+
+  function currentTrack() {
+    if (lastTrack) return lastTrack;
+    if (typeof state === 'undefined' || !state.currentTrackId || !state.tracksList) return null;
+    return state.tracksList.find(function (t) { return t.id === state.currentTrackId; }) || null;
+  }
 
   function setPlayUi(playing) {
     if (typeof state !== 'undefined') state.playing = !!playing;
     var btn = playBtn();
     if (btn) btn.textContent = playing ? '\u23F8' : '\u25B6';
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
-    }
   }
 
-  function mediaPlay() {
-    var a = audioEl();
-    if (!a || (typeof state !== 'undefined' && !state.isLoadedMetadata)) return;
-    if (navigator.audioSession) {
-      try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
-    }
-    var p = a.play();
-    if (p && p.catch) p.catch(function (e) { console.error('Play failed', e); });
-    setPlayUi(true);
+  function setMediaPlaying() {
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
   }
 
-  function mediaPause() {
+  function setMediaPaused() {
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  }
+
+  function syncPlaybackState() {
     var a = audioEl();
     if (!a) return;
-    a.pause();
-    setPlayUi(false);
+    if (a.paused) setMediaPaused();
+    else setMediaPlaying();
+  }
+
+  function healPlaybackState() {
+    var a = audioEl();
+    if (!a || !('mediaSession' in navigator)) return;
+    if (!a.paused && navigator.mediaSession.playbackState !== 'playing') {
+      setMediaPlaying();
+    } else if (a.paused && navigator.mediaSession.playbackState !== 'paused') {
+      setMediaPaused();
+    }
+  }
+
+  function syncPositionState() {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+    var a = audioEl();
+    if (!a || !a.duration || isNaN(a.duration)) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: a.duration,
+        playbackRate: a.playbackRate || 1,
+        position: Math.min(a.currentTime, a.duration)
+      });
+    } catch (e) { /* ignore */ }
   }
 
   function coverArtworkUrl() {
@@ -1749,48 +2106,191 @@ window.addEventListener('beforeunload', () => {
     } catch (e) { /* ignore */ }
   }
 
-  function initMediaSession() {
+  function claimIOSPlayback() {
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
+    }
+  }
+
+  function mediaPlay() {
+    var a = audioEl();
+    if (!a || !a.src) return;
+    if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
+    claimIOSPlayback();
+    var p = a.play();
+    if (p && p.then) {
+      p.then(function () {
+        setMediaPlaying();
+        setPlayUi(true);
+        syncPositionState();
+      }).catch(function (e) { console.error('Play failed', e); });
+    } else {
+      setMediaPlaying();
+      setPlayUi(true);
+    }
+  }
+
+  function mediaPause() {
+    var a = audioEl();
+    if (!a) return;
+    a.pause();
+    setMediaPaused();
+    setPlayUi(false);
+  }
+
+  function setHandler(action, fn) {
+    try { navigator.mediaSession.setActionHandler(action, fn); } catch (e) { /* unsupported */ }
+  }
+
+  // Re-bind on each playing event — iOS 17+ requires handlers while audio is active.
+  function bindMediaSessionHandlers() {
     if (!('mediaSession' in navigator)) return;
-    navigator.mediaSession.setActionHandler('play', function () { mediaPlay(); });
-    navigator.mediaSession.setActionHandler('pause', function () { mediaPause(); });
-    navigator.mediaSession.setActionHandler('previoustrack', function () {
+
+    setHandler('play', function () {
+      var a = audioEl();
+      // Bluetooth toggle: if OS thinks we are paused but audio is playing, it sends
+      // "play" when the user wanted pause. Toggle instead of no-op.
+      if (a && !a.paused) {
+        mediaPause();
+        return;
+      }
+      mediaPlay();
+    });
+
+    setHandler('pause', function () { mediaPause(); });
+
+    // Some headsets / CarPlay send stop instead of pause.
+    setHandler('stop', function () { mediaPause(); });
+
+    setHandler('previoustrack', function () {
       try { app.prevTrack(); } catch (e) {}
     });
-    navigator.mediaSession.setActionHandler('nexttrack', function () {
+    setHandler('nexttrack', function () {
       try { app.nextTrack(); } catch (e) {}
+    });
+
+    ['seekbackward', 'seekforward', 'seekto'].forEach(function (action) {
+      setHandler(action, null);
     });
   }
 
-  window.addEventListener('DOMContentLoaded', function () {
-    initMediaSession();
+  function activateMediaSession(track) {
+    if (track) {
+      lastTrack = track;
+      updateMediaMetadata(track);
+    } else if (currentTrack()) {
+      updateMediaMetadata(currentTrack());
+    }
+    claimIOSPlayback();
+    bindMediaSessionHandlers();
+    syncPlaybackState();
+  }
 
+  function startMediaKeepalive() {
+    if (keepaliveTimer) return;
+    keepaliveTimer = setInterval(function () {
+      var a = audioEl();
+      if (!a || a.paused || !a.src) return;
+      claimIOSPlayback();
+      bindMediaSessionHandlers();
+      updateMediaMetadata(currentTrack());
+      syncPositionState();
+      healPlaybackState();
+    }, 30000);
+  }
+
+  function stopMediaKeepalive() {
+    if (!keepaliveTimer) return;
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+
+  window.__fankActivateMediaSession = activateMediaSession;
+
+  window.addEventListener('DOMContentLoaded', function () {
     var a = audioEl();
     if (a) {
-      a.addEventListener('play', function () { setPlayUi(true); });
-      a.addEventListener('pause', function () { setPlayUi(false); });
+      if (a.parentNode !== document.body) document.body.appendChild(a);
+
+      a.addEventListener('play', function () {
+        setMediaPlaying();
+        setPlayUi(true);
+        startMediaKeepalive();
+      });
+      a.addEventListener('playing', function () {
+        bindMediaSessionHandlers();
+        setMediaPlaying();
+        setPlayUi(true);
+        syncPositionState();
+        startMediaKeepalive();
+      });
+      a.addEventListener('pause', function () {
+        setMediaPaused();
+        setPlayUi(false);
+        stopMediaKeepalive();
+      });
+      a.addEventListener('ended', function () {
+        setMediaPaused();
+        stopMediaKeepalive();
+      });
+      // Do NOT mark paused on waiting/stalled — HTTP streaming buffers while
+      // the user is still "playing". False paused state makes iOS drop our
+      // Now Playing card and hand controls to another app (e.g. YouTube).
+      a.addEventListener('waiting', function () {
+        if (!a.paused) healPlaybackState();
+      });
+      a.addEventListener('stalled', function () {
+        if (!a.paused) healPlaybackState();
+      });
+
+      a.addEventListener('timeupdate', function () {
+        syncPositionState();
+        var now = Date.now();
+        if (now - lastStateHeal > 2000) {
+          lastStateHeal = now;
+          healPlaybackState();
+        }
+      });
+      a.addEventListener('loadedmetadata', syncPositionState);
     }
 
-    function claimIOSPlayback() {
-      if (navigator.audioSession) {
-        try { navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
-      }
-    }
     document.addEventListener('click', claimIOSPlayback, true);
     document.addEventListener('touchstart', claimIOSPlayback, true);
 
+    var btn = playBtn();
+    if (btn) {
+      btn.addEventListener('click', function () {
+        activateMediaSession(currentTrack());
+      }, true);
+    }
+
+    // Re-claim Now Playing when returning to the app (iOS often drops session in background).
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden || typeof state === 'undefined' || !state.playing) return;
-      var el = audioEl();
-      if (el && el.paused) mediaPlay();
+      if (document.hidden) return;
+      var a = audioEl();
+      if (a && !a.paused && a.src) {
+        activateMediaSession(currentTrack());
+        startMediaKeepalive();
+      } else {
+        syncPlaybackState();
+        syncPositionState();
+        updateMediaMetadata(currentTrack());
+      }
+    });
+
+    window.addEventListener('pageshow', function () {
+      var a = audioEl();
+      if (a && !a.paused && a.src) activateMediaSession(currentTrack());
     });
 
     if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
       var origPlayTrack = app.playTrack;
       app.playTrack = async function (track) {
+        activateMediaSession(track);
         var result = await origPlayTrack.apply(app, arguments);
         updateMediaMetadata(track);
-        var el = audioEl();
-        setPlayUi(el && !el.paused);
+        syncPlaybackState();
+        syncPositionState();
         return result;
       };
       app.__mediaWrapped = true;
@@ -1801,8 +2301,12 @@ window.addEventListener('beforeunload', () => {
         if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
         var el = audioEl();
         if (!el) return;
-        if (el.paused) mediaPlay();
-        else mediaPause();
+        if (el.paused) {
+          activateMediaSession(currentTrack());
+          mediaPlay();
+        } else {
+          mediaPause();
+        }
       };
       app.__toggleWrapped = true;
     }
@@ -2071,18 +2575,13 @@ window.addEventListener('beforeunload', () => {
     libraryLoad = async function () {
       await refreshOfflinePanel();
       if (state.offlineMode || !navigator.onLine) {
-        return libraryLoadOffline();
-      }
-      var grid = document.getElementById('books-grid');
-      if (grid) grid.innerHTML = '<p style="color:var(--text-muted)">Loading...</p>';
-      var res = await apiFetch('/books', 'GET');
-      if (res && res.success && Array.isArray(res.books)) {
-        grid.innerHTML = '';
-        res.books.forEach(function (book) { renderBookCard(book); });
-        await markOfflineBadges();
-      } else {
         await libraryLoadOffline();
+        await renderContinueListening();
+        setTimeout(function () { maybeRestorePlayerOnLoad(); }, 800);
+        return;
       }
+      await origLibraryLoad();
+      await markOfflineBadges();
     };
 
     var origRenderBookCard = renderBookCard;
@@ -2133,12 +2632,15 @@ window.addEventListener('beforeunload', () => {
         try {
           await FankOffline.downloadBook(state.currentBookId, function (info) {
             if (!status) return;
-            if (info.phase === 'track') {
+            if (info.phase === 'track-bytes' && info.bytesTotal) {
+              status.textContent = 'Downloading ' + info.current + '/' + info.total + ': ' + info.trackTitle +
+                ' (' + FankOffline.formatBytes(info.bytesDone) + ' / ' + FankOffline.formatBytes(info.bytesTotal) + ')';
+            } else if (info.phase === 'track') {
               status.textContent = 'Downloading ' + info.current + '/' + info.total + ': ' + info.trackTitle;
             } else if (info.phase === 'done') {
               status.textContent = 'Download complete.';
             } else if (info.phase === 'start') {
-              status.textContent = 'Starting download…';
+              status.textContent = 'Starting download… (use Wi‑Fi for large books)';
             }
           });
           await refreshOfflinePanel();
@@ -2191,6 +2693,49 @@ window.addEventListener('beforeunload', () => {
         });
       }
     });
+  });
+})();
+</script>
+
+<!-- fankhauser-app-version -->
+<script>
+(function () {
+  function formatDeployedAt(iso) {
+    if (!iso) return '';
+    try {
+      return new Date(iso).toLocaleString(undefined, {
+        month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+      });
+    } catch (e) { return ''; }
+  }
+
+  function renderVersion(info) {
+    if (!info || !info.commit) return;
+    var label = 'v' + (info.version || '?') + ' \u00b7 ' + info.commit;
+    var tip = info.branch + ' @ ' + (info.commitFull || info.commit);
+    if (info.deployedAt) tip += '\nDeployed: ' + formatDeployedAt(info.deployedAt);
+
+    ['app-version', 'app-version-header', 'app-version-mobile'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = label;
+      el.title = tip;
+      el.classList.remove('hidden');
+    });
+    var sidebar = document.getElementById('sidebar-version');
+    if (sidebar) sidebar.classList.remove('hidden');
+  }
+
+  function loadVersion() {
+    fetch('/version.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(renderVersion)
+      .catch(function () {});
+  }
+
+  window.addEventListener('DOMContentLoaded', loadVersion);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) loadVersion();
   });
 })();
 </script>

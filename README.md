@@ -228,14 +228,35 @@ and running deploy by hand, but from your editor environment.
 ssh fankadmin@<server> "bash /app/deploy.sh"
 ```
 
-`deploy.sh` does `git pull --ff-only`, `npm install`, and `pm2 restart`.
+`deploy.sh` fetches and hard-resets to `origin/main`, runs `npm install`, and `pm2 restart`.
+
+### Option D — server cron (every 5 minutes)
+
+Cron must run as **appuser** (not `fankadmin`). The old `fankadmin` cron failed silently
+because `deploy.sh` called `sudo -u appuser`, which prompts for a password in non-interactive cron.
+
+**One-time setup on the server** (after at least one manual `bash /app/deploy.sh` so these scripts exist):
+
+```bash
+sudo bash /app/scripts/install-auto-deploy-cron.sh
+```
+
+**Diagnose problems:**
+
+```bash
+bash /app/scripts/check-deploy-status.sh
+tail -50 /home/appuser/deploy.log
+```
+
+You should see `v1.0.x · <commit>` in the app sidebar after a successful deploy. If
+`version.json` still shows `"dev"` or an old commit, auto-deploy is not running.
 
 ### Deploy rules
 
 - The server's `/app` is a git checkout. **Do not hand-edit files on the server** —
   the next pull will conflict. Make all changes via the repo.
-- `--ff-only` fails loudly if the server has diverged (e.g. someone edited it),
-  which is your cue to reconcile rather than auto-merge.
+- `deploy.sh` uses `git reset --hard origin/main` so the server always matches GitHub;
+  any local edits on the server are discarded on deploy.
 
 ---
 

@@ -177,16 +177,97 @@
 
   function fetchJson(url) {
     return fetch(url, { credentials: 'include' }).then(function (res) {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
       return res.json();
     });
   }
 
-  function fetchBlob(url) {
-    return fetch(url, { credentials: 'include' }).then(function (res) {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+  // iOS Safari often fails with "Load failed" on a single large fetch(). Download in
+  // small Range chunks instead. Keep chunks modest — Cloudflare/tunnel can 502 on
+  // slow or long-lived connections (common around 80–100 MB into a download).
+  var CHUNK_SIZE = 512 * 1024; // 512 KB per request
+  var CHUNK_MAX_RETRIES = 6;
+
+  function fetchBlobWhole(url) {
+    return fetchWithRetry(url, { credentials: 'include' }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
       return res.blob();
     });
+  }
+
+  function fetchWithRetry(url, options, attempt) {
+    attempt = attempt || 0;
+    return fetch(url, options).then(function (res) {
+      var retryable = res.status === 502 || res.status === 503 || res.status === 524 ||
+        res.status === 408 || res.status === 429;
+      if (retryable && attempt < CHUNK_MAX_RETRIES) {
+        var wait = Math.min(1000 * Math.pow(2, attempt), 16000);
+        return new Promise(function (r) { setTimeout(r, wait); }).then(function () {
+          return fetchWithRetry(url, options, attempt + 1);
+        });
+      }
+      return res;
+    }).catch(function (err) {
+      if (attempt < CHUNK_MAX_RETRIES) {
+        var wait = Math.min(1000 * Math.pow(2, attempt), 16000);
+        return new Promise(function (r) { setTimeout(r, wait); }).then(function () {
+          return fetchWithRetry(url, options, attempt + 1);
+        });
+      }
+      throw err;
+    });
+  }
+
+  function fetchBlobChunked(url, mimeType, onByteProgress) {
+    return fetchWithRetry(url, {
+      credentials: 'include',
+      headers: { Range: 'bytes=0-0' }
+    }).then(function (probeRes) {
+      if (probeRes.status === 206) {
+        var cr = probeRes.headers.get('Content-Range') || '';
+        var total = parseInt(cr.split('/')[1], 10);
+        if (!total || isNaN(total)) return fetchBlobWhole(url);
+        return downloadInChunks(url, total, mimeType, onByteProgress);
+      }
+      if (probeRes.ok) return probeRes.blob();
+      throw new Error('HTTP ' + probeRes.status + ' for ' + url);
+    });
+  }
+
+  function downloadInChunks(url, total, mimeType, onByteProgress) {
+    var parts = [];
+    var offset = 0;
+
+    function nextChunk() {
+      if (offset >= total) {
+        return new Blob(parts, { type: mimeType || 'audio/mp4' });
+      }
+      var end = Math.min(offset + CHUNK_SIZE - 1, total - 1);
+      return fetchWithRetry(url, {
+        credentials: 'include',
+        headers: { Range: 'bytes=' + offset + '-' + end }
+      }).then(function (res) {
+        if (!res.ok && res.status !== 206) {
+          throw new Error('HTTP ' + res.status + ' at ' + formatBytes(offset) + ' of ' + url +
+            ' (try Wi‑Fi; Cloudflare may timeout — tap Download again to retry)');
+        }
+        return res.arrayBuffer();
+      }).then(function (buf) {
+        if (!buf || !buf.byteLength) {
+          throw new Error('Empty chunk at ' + formatBytes(offset));
+        }
+        parts.push(buf);
+        offset = end + 1;
+        if (typeof onByteProgress === 'function') onByteProgress(offset, total);
+        return nextChunk();
+      });
+    }
+
+    return nextChunk();
+  }
+
+  function fetchBlob(url, onByteProgress) {
+    return fetchBlobChunked(url, 'audio/mp4', onByteProgress);
   }
 
   var FankOffline = {
@@ -283,11 +364,24 @@
               percent: Math.round((i / total) * 100)
             });
 
-            return fetchBlob('/api/stream/' + track.id).then(function (blob) {
+            var streamUrl = '/api/stream/' + track.id;
+            return fetchBlob(streamUrl, function (done, totalBytes) {
+              report({
+                phase: 'track-bytes',
+                current: i + 1,
+                total: total,
+                trackTitle: track.title,
+                bytesDone: done,
+                bytesTotal: totalBytes,
+                percent: totalBytes ? Math.round((done / totalBytes) * 100) : 0
+              });
+            }).then(function (blob) {
               bytesTotal += blob.size;
               return putTrackBlob(track.id, bid, blob, blob.type).then(function () {
                 return downloadTrack(i + 1);
               });
+            }).catch(function (err) {
+              throw new Error('"' + track.title + '": ' + (err.message || err));
             });
           }
 

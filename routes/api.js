@@ -88,6 +88,41 @@ module.exports = (pool) => {
         }
     });
 
+    // GET /api/progress/recent — most recently listened track across all books
+    router.get('/progress/recent', requireAuth, async (req, res) => {
+        const userId = req.session.userId;
+
+        try {
+            const result = await pool.query(`
+                SELECT p.track_id, p.position_seconds, p.last_updated,
+                       t.title AS track_title, t.book_id,
+                       b.title AS book_title, b.author AS book_author, b.cover_image_path
+                FROM playback_progress p
+                JOIN tracks t ON p.track_id = t.id
+                JOIN books b ON t.book_id = b.id
+                WHERE p.user_id = $1 AND p.position_seconds > 0
+                ORDER BY p.last_updated DESC
+                LIMIT 1
+            `, [userId]);
+
+            const row = result.rows[0] || null;
+            return res.json({
+                success: true,
+                book_id: row ? row.book_id : null,
+                book_title: row ? row.book_title : null,
+                book_author: row ? row.book_author : null,
+                cover_image_path: row ? row.cover_image_path : null,
+                track_id: row ? row.track_id : null,
+                track_title: row ? row.track_title : null,
+                position_seconds: row ? row.position_seconds : null,
+                last_updated: row ? row.last_updated : null
+            });
+        } catch (err) {
+            console.error('GET /api/progress/recent error:', err);
+            return res.status(500).json({ success: false, error: 'Internal server error' });
+        }
+    });
+
     // GET /api/progress/:trackId
     router.get('/progress/:trackId', requireAuth, async (req, res) => {
         const userId = req.session.userId;

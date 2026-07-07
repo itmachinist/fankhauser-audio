@@ -6,6 +6,7 @@
 const path = require('path');
 const express = require('express');
 const { saveCoverFromAudio } = require('../lib/extract-cover');
+const { optimizeAudioFile } = require('../lib/audio-encode');
 
 module.exports = (pool, upload) => {
     const router = express.Router();
@@ -65,7 +66,9 @@ module.exports = (pool, upload) => {
 
 
             const tracksResult = await pool.query(
-                'SELECT id, title, track_number, duration_seconds, file_path, chapters FROM tracks WHERE book_id = $1 ORDER BY track_number ASC', [bookId]
+                `SELECT id, title, track_number, duration_seconds, file_path, chapters,
+                    file_size_bytes, audio_codec, audio_bitrate, audio_channels
+                 FROM tracks WHERE book_id = $1 ORDER BY track_number ASC`, [bookId]
             );
 
             const book = bookResult.rows[0];
@@ -135,16 +138,35 @@ module.exports = (pool, upload) => {
             const bookCheck = await pool.query('SELECT id FROM books WHERE id = $1', [bookId]);
             if (bookCheck.rows.length === 0) return res.status(404).json({ success: false, error: 'Book not found' });
 
-            const filePath = req.file ? `uploads/books/${req.file.filename}` : null;
+            let filePath = req.file ? `uploads/books/${req.file.filename}` : null;
+            let encodingMeta = null;
+            let optimizeAction = null;
+            let audioAbsPath = null;
+
+            if (req.file) {
+                const opt = await optimizeAudioFile(req.file.path);
+                audioAbsPath = opt.path;
+                filePath = 'uploads/books/' + path.basename(opt.path);
+                encodingMeta = opt.probe;
+                optimizeAction = opt.action;
+            }
+
             const result = await pool.query(
-                'INSERT INTO tracks (book_id, title, track_number, file_path) VALUES ($1, $2, $3, $4) RETURNING id',
-                [bookId, title.trim(), parseInt(track_number, 10), filePath]
+                `INSERT INTO tracks (book_id, title, track_number, file_path, file_size_bytes, audio_codec, audio_bitrate, audio_channels)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+                [
+                    bookId, title.trim(), parseInt(track_number, 10), filePath,
+                    encodingMeta ? encodingMeta.sizeBytes : null,
+                    encodingMeta ? encodingMeta.codec : null,
+                    encodingMeta ? encodingMeta.bitrateKbps : null,
+                    encodingMeta ? encodingMeta.channels : null
+                ]
             );
 
             let coverExtracted = null;
-            if (req.file) {
+            if (audioAbsPath) {
                 try {
-                    coverExtracted = await maybeSetCoverFromTrack(bookId, req.file.path);
+                    coverExtracted = await maybeSetCoverFromTrack(bookId, audioAbsPath);
                 } catch (e) {
                     console.error('embedded cover extract:', e.message);
                 }
@@ -153,7 +175,8 @@ module.exports = (pool, upload) => {
             return res.status(201).json({
                 success: true,
                 trackId: result.rows[0].id,
-                ...(coverExtracted ? { coverExtracted } : {})
+                ...(coverExtracted ? { coverExtracted } : {}),
+                ...(optimizeAction ? { optimizeAction } : {})
             });
         } catch (err) {
             console.error('POST /books/:id/tracks error:', err);
