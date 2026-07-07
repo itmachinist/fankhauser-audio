@@ -4,21 +4,28 @@
 set -euo pipefail
 
 APP_DIR=/app
-LOG_PREFIX="[auto-deploy $(date -u +"%Y-%m-%dT%H:%M:%SZ")]"
 
-log() { echo "$LOG_PREFIX $*"; }
+log() {
+  echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] $*"
+}
 
 cd "$APP_DIR"
 
-if ! git fetch origin main 2>&1; then
-  log "ERROR: git fetch failed (SSH key, network, or git remote?)"
+log "cron check started"
+
+if ! FETCH_OUT=$(git fetch origin main 2>&1); then
+  log "ERROR: git fetch failed: $FETCH_OUT"
   exit 1
+fi
+if [ -n "$FETCH_OUT" ]; then
+  log "$FETCH_OUT"
 fi
 
 LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse origin/main)
 
 if [ "$LOCAL" = "$REMOTE" ]; then
+  log "up to date ($LOCAL)"
   exit 0
 fi
 
