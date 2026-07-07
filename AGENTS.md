@@ -43,3 +43,13 @@ If restart fails, check logs: `sudo -u appuser pm2 logs fankhauser-audio --lines
 ## If you are in a cloud/local clone (not SSH to the server)
 
 You **cannot** reach the production server. Do not claim you checked it. Tell the user to use **Remote SSH → open `/app` → new Agent chat there**.
+
+## Pull requests
+
+When you finish a change that has an open PR (or you open one):
+
+1. Resolve conflicts with `main`, push, and mark draft PRs ready.
+2. **Merge the PR** (`gh pr merge --merge --delete-branch`) — do not leave completed work sitting in open requests.
+3. Confirm with `gh pr list --state open`.
+
+The user expects merged code on `main`, not a backlog of open PRs.

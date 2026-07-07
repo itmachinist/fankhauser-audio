@@ -1,0 +1,17 @@
+---
+description: Merge pull requests when agent work is complete — do not leave PRs open
+alwaysApply: true
+---
+
+# Pull request workflow
+
+When you finish a change that has an open pull request (or you create one):
+
+1. **Resolve conflicts** — merge or rebase `main` into the PR branch; fix conflicts; push.
+2. **Mark draft PRs ready** — `gh pr ready <number>` if the PR is still a draft.
+3. **Merge the PR** — `gh pr merge <number> --merge --delete-branch` once checks pass (or there are no required checks).
+4. **Confirm** — `gh pr list --state open` should show no stale PRs for completed work.
+
+Do **not** stop after pushing a branch or opening a PR. The user expects merged code on `main`, not a queue of open requests.
+
+If merge is blocked (failing CI, missing secrets, user must review), say exactly what is blocking and what you already merged.

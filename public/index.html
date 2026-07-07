@@ -1011,7 +1011,6 @@ const app = {
     },
 
     playTrack: async (track, index, startPosition = null, autoPlay = undefined) => {
-        if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
         state.currentTrackId = track.id;
         state.tracksList = track.track_list || state.tracksList || []; 
         state.isLoadedMetadata = false;
@@ -1025,6 +1024,9 @@ const app = {
 
         document.getElementById('player-title').innerText = track.title;
         document.getElementById('player-book-title').innerText = (state.currentBookId) ? await getBookTitle(state.currentBookId) : 'Unknown Book';
+
+        if (window.__fankSetPlayerCover) window.__fankSetPlayerCover();
+        if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
 
         let streamSrc = `/api/stream/${track.id}`;
         if (window.FankOffline) {
@@ -1079,6 +1081,8 @@ const app = {
             coverPath: coverPath,
             wasPlaying: state.playing
         });
+
+        if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
     },
 
     togglePlay: () => {
@@ -1231,6 +1235,13 @@ async function libraryLoad() {
 }
 
 function renderBookCard(book) {
+    if (!window.bookMetaCache) window.bookMetaCache = {};
+    window.bookMetaCache[book.id] = {
+        title: book.title,
+        author: book.author || '',
+        coverPath: book.cover_image_path || ''
+    };
+
     const card = document.createElement('a');
     card.className = 'book-card';
     card.href = '#'; 
@@ -1271,6 +1282,13 @@ async function bookDetailRender(bookId) {
     
     state.currentBookId = bookId;
     state.tracksList = res.book.tracks || [];
+
+    if (!window.bookMetaCache) window.bookMetaCache = {};
+    window.bookMetaCache[bookId] = {
+        title: res.book.title,
+        author: res.book.author || '',
+        coverPath: res.book.cover_image_path || ''
+    };
 
     document.getElementById('detail-cover').src = res.book.cover_image_path ? '/' + res.book.cover_image_path : '';
     document.getElementById('detail-title').innerText = res.book.title;
@@ -1399,6 +1417,7 @@ async function getBookTitle(bookId) {
      if(res && res.success && res.book) {
          window.bookMetaCache[bookId] = {
              title: res.book.title,
+             author: res.book.author || '',
              coverPath: res.book.cover_image_path || ''
          };
          return res.book.title;
@@ -2093,18 +2112,122 @@ window.addEventListener('pagehide', flushListeningState);
 
 <!-- fankhauser-media-session -->
 <script>
-/* fankhauser-media-session: lock-screen / headphone / CarPlay play-pause on iOS
+/* fankhauser-media-session: lock-screen / headphone / CarPlay on iOS
  *
- * iOS uses two different remote-control paths:
- * - Lock screen: explicit Play and Pause buttons -> pause handler
- * - Bluetooth: usually ONE button that TOGGLES based on playbackState
- *   If playbackState says "paused" while audio is playing, BT sends "play"
- *   (no-op) instead of pause — exactly "play works, pause doesn't".
+ * iOS quirks (see also overdevs.com/ios-mediasession, dbushell.com):
+ * - Artwork must be <=128px in the first artwork[] entry or lock screen shows grey box
+ * - We canvas-resize covers to 96, 128, 512 and put 96 first
+ * - Do NOT register seekbackward/seekforward handlers — iOS hides next/prev track buttons
+ * - album field is hidden when artist is set; artist shows book title on lock screen
+ * - playbackState must match actual audio state (see healPlaybackState / frozen detection)
+ * - Re-bind setActionHandler on playing + keepalive (iOS 17+ drops handlers)
  */
 (function () {
   var lastTrack = null;
   var lastStateHeal = 0;
   var keepaliveTimer = null;
+  var pausedKeepaliveTimer = null;
+  var lastKnownTime = 0;
+  var lastAdvanceAt = 0;
+  var isBuffering = false;
+  var lastFrozenHeal = 0;
+  var artworkCache = {};
+  var artworkBuilds = {};
+
+  function bookMeta() {
+    if (typeof state === 'undefined' || !state.currentBookId || !window.bookMetaCache) return null;
+    return window.bookMetaCache[state.currentBookId] || null;
+  }
+
+  function toAbsoluteUrl(src) {
+    if (!src) return '';
+    if (src.indexOf('http') === 0 || src.indexOf('blob:') === 0) return src;
+    return window.location.origin + (src.charAt(0) === '/' ? src : '/' + src);
+  }
+
+  function resolveCoverImageUrl() {
+    var meta = bookMeta();
+    if (meta && meta.coverPath) {
+      return '/' + String(meta.coverPath).replace(/^\//, '');
+    }
+    var thumb = document.getElementById('player-cover-thumb');
+    var detail = document.getElementById('detail-cover');
+    var src = (thumb && thumb.getAttribute('src')) || (detail && detail.getAttribute('src')) || '';
+    return src || '';
+  }
+
+  function setPlayerCoverFromUrl(url) {
+    var thumb = document.getElementById('player-cover-thumb');
+    if (thumb && url) thumb.src = url;
+  }
+
+  function setPlayerCover() {
+    setPlayerCoverFromUrl(resolveCoverImageUrl());
+  }
+
+  function loadImage(url) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      var abs = toAbsoluteUrl(url);
+      if (abs.indexOf('blob:') !== 0 && abs.indexOf(window.location.origin) !== 0) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { reject(new Error('cover load failed')); };
+      img.src = abs;
+    });
+  }
+
+  function resizeImageToBlob(img, size) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        var ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, size, size);
+        canvas.toBlob(function (blob) {
+          if (!blob) { reject(new Error('toBlob failed')); return; }
+          resolve({
+            blob: blob,
+            url: URL.createObjectURL(blob),
+            size: size
+          });
+        }, 'image/jpeg', 0.88);
+      } catch (e) { reject(e); }
+    });
+  }
+
+  // iOS lock screen: first artwork entry must be <=128px or you get a grey box.
+  // Provide 96 first (lock screen), then 128 and 512 (expanded/CarPlay on newer iOS).
+  function buildArtworkEntries(imageUrl) {
+    if (!imageUrl) return Promise.resolve([]);
+    var abs = toAbsoluteUrl(imageUrl);
+    if (artworkCache[abs]) return Promise.resolve(artworkCache[abs]);
+    if (artworkBuilds[abs]) return artworkBuilds[abs];
+
+    artworkBuilds[abs] = loadImage(imageUrl).then(function (img) {
+      var sizes = [96, 128, 512];
+      return Promise.all(sizes.map(function (s) { return resizeImageToBlob(img, s); }));
+    }).then(function (resized) {
+      var entries = resized.map(function (r) {
+        return {
+          src: r.url,
+          sizes: r.size + 'x' + r.size,
+          type: r.blob.type || 'image/jpeg'
+        };
+      });
+      artworkCache[abs] = entries;
+      delete artworkBuilds[abs];
+      return entries;
+    }).catch(function (e) {
+      delete artworkBuilds[abs];
+      console.warn('Artwork resize failed, using direct URL', e);
+      return [{ src: abs, sizes: '96x96', type: 'image/jpeg' }];
+    });
+
+    return artworkBuilds[abs];
+  }
 
   function audioEl() { return document.getElementById('audio-player'); }
   function playBtn() { return document.getElementById('btn-play-pause'); }
@@ -2136,9 +2259,64 @@ window.addEventListener('pagehide', flushListeningState);
     else setMediaPlaying();
   }
 
+  function markTimeAdvance() {
+    var a = audioEl();
+    if (!a) return;
+    var ct = a.currentTime;
+    if (ct !== lastKnownTime) {
+      lastKnownTime = ct;
+      lastAdvanceAt = Date.now();
+    }
+  }
+
+  function isFrozenPlayback() {
+    var a = audioEl();
+    if (!a || a.paused || !a.src || isBuffering) return false;
+    if (!lastAdvanceAt) return false;
+    return Date.now() - lastAdvanceAt > 2500;
+  }
+
+  function healFrozenPlayback() {
+    var now = Date.now();
+    if (now - lastFrozenHeal < 3000) return;
+    lastFrozenHeal = now;
+
+    var a = audioEl();
+    if (!a || !a.src) return;
+    claimIOSPlayback();
+    activateMediaSession(currentTrack());
+    var t = a.currentTime;
+    a.pause();
+    setMediaPaused();
+    setPlayUi(false);
+    a.currentTime = t;
+    var p = a.play();
+    if (p && p.then) {
+      p.then(function () {
+        setMediaPlaying();
+        setPlayUi(true);
+        syncPositionState();
+        lastAdvanceAt = Date.now();
+      }).catch(function (e) {
+        console.error('Resume after freeze failed', e);
+        setMediaPaused();
+        setPlayUi(false);
+      });
+    }
+  }
+
+  function isActuallyPlaying() {
+    var a = audioEl();
+    return !!(a && !a.paused && a.src && !isFrozenPlayback());
+  }
+
   function healPlaybackState() {
     var a = audioEl();
     if (!a || !('mediaSession' in navigator)) return;
+    if (isFrozenPlayback()) {
+      setMediaPaused();
+      return;
+    }
     if (!a.paused && navigator.mediaSession.playbackState !== 'playing') {
       setMediaPlaying();
     } else if (a.paused && navigator.mediaSession.playbackState !== 'paused') {
@@ -2160,26 +2338,41 @@ window.addEventListener('pagehide', flushListeningState);
   }
 
   function coverArtworkUrl() {
-    var thumb = document.getElementById('player-cover-thumb');
-    var detail = document.getElementById('detail-cover');
-    var src = (thumb && thumb.getAttribute('src')) || (detail && detail.getAttribute('src')) || '';
-    if (!src) return [];
-    var abs = src.indexOf('http') === 0 ? src : (window.location.origin + (src.charAt(0) === '/' ? src : '/' + src));
-    return [{ src: abs, sizes: '96x96', type: 'image/jpeg' }];
+    return buildArtworkEntries(resolveCoverImageUrl());
   }
 
   function updateMediaMetadata(track) {
-    if (!('mediaSession' in navigator) || !track) return;
-    var bookEl = document.getElementById('player-book-title');
-    var bookTitle = bookEl ? bookEl.textContent : '';
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: track.title || 'Unknown track',
-        artist: bookTitle || 'Fankhauser Audio',
-        album: bookTitle || 'Audiobook',
-        artwork: coverArtworkUrl()
-      });
-    } catch (e) { /* ignore */ }
+    if (!('mediaSession' in navigator)) return Promise.resolve();
+    if (!track) track = currentTrack();
+    if (!track) return Promise.resolve();
+
+    var bookTitle = '';
+    var author = '';
+    var meta = bookMeta();
+    if (meta) {
+      bookTitle = meta.title || '';
+      author = meta.author || '';
+    }
+    if (!bookTitle) {
+      var bookEl = document.getElementById('player-book-title');
+      bookTitle = bookEl ? bookEl.textContent : '';
+    }
+
+    var coverUrl = resolveCoverImageUrl();
+    setPlayerCoverFromUrl(coverUrl);
+
+    return buildArtworkEntries(coverUrl).then(function (artwork) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: track.title || 'Unknown track',
+          artist: bookTitle || 'Fankhauser Audio',
+          album: author || bookTitle || 'Audiobook',
+          artwork: artwork
+        });
+      } catch (e) {
+        console.warn('MediaMetadata failed', e);
+      }
+    });
   }
 
   function claimIOSPlayback() {
@@ -2224,10 +2417,13 @@ window.addEventListener('pagehide', flushListeningState);
 
     setHandler('play', function () {
       var a = audioEl();
-      // Bluetooth toggle: if OS thinks we are paused but audio is playing, it sends
-      // "play" when the user wanted pause. Toggle instead of no-op.
-      if (a && !a.paused) {
+      // Bluetooth toggle: only when audio is actually advancing.
+      if (a && isActuallyPlaying()) {
         mediaPause();
+        return;
+      }
+      if (isFrozenPlayback()) {
+        healFrozenPlayback();
         return;
       }
       mediaPlay();
@@ -2253,13 +2449,11 @@ window.addEventListener('pagehide', flushListeningState);
   function activateMediaSession(track) {
     if (track) {
       lastTrack = track;
-      updateMediaMetadata(track);
-    } else if (currentTrack()) {
-      updateMediaMetadata(currentTrack());
     }
     claimIOSPlayback();
     bindMediaSessionHandlers();
     syncPlaybackState();
+    updateMediaMetadata(track || currentTrack()).catch(function () {});
   }
 
   function startMediaKeepalive() {
@@ -2269,7 +2463,7 @@ window.addEventListener('pagehide', flushListeningState);
       if (!a || a.paused || !a.src) return;
       claimIOSPlayback();
       bindMediaSessionHandlers();
-      updateMediaMetadata(currentTrack());
+      updateMediaMetadata(currentTrack()).catch(function () {});
       syncPositionState();
       healPlaybackState();
     }, 30000);
@@ -2281,7 +2475,31 @@ window.addEventListener('pagehide', flushListeningState);
     keepaliveTimer = null;
   }
 
+  function startPausedKeepalive() {
+    if (pausedKeepaliveTimer) return;
+    pausedKeepaliveTimer = setInterval(function () {
+      var a = audioEl();
+      if (!a || !a.paused || !a.src) {
+        stopPausedKeepalive();
+        return;
+      }
+      claimIOSPlayback();
+      bindMediaSessionHandlers();
+      updateMediaMetadata(currentTrack()).catch(function () {});
+      syncPlaybackState();
+      syncPositionState();
+    }, 15000);
+  }
+
+  function stopPausedKeepalive() {
+    if (!pausedKeepaliveTimer) return;
+    clearInterval(pausedKeepaliveTimer);
+    pausedKeepaliveTimer = null;
+  }
+
   window.__fankActivateMediaSession = activateMediaSession;
+  window.__fankSetPlayerCover = setPlayerCover;
+  window.__fankUpdateMediaMetadata = updateMediaMetadata;
 
   window.addEventListener('DOMContentLoaded', function () {
     var a = audioEl();
@@ -2289,21 +2507,29 @@ window.addEventListener('pagehide', flushListeningState);
       if (a.parentNode !== document.body) document.body.appendChild(a);
 
       a.addEventListener('play', function () {
+        isBuffering = false;
+        stopPausedKeepalive();
         setMediaPlaying();
         setPlayUi(true);
         startMediaKeepalive();
+        lastAdvanceAt = Date.now();
       });
       a.addEventListener('playing', function () {
+        isBuffering = false;
         bindMediaSessionHandlers();
         setMediaPlaying();
         setPlayUi(true);
         syncPositionState();
+        updateMediaMetadata(currentTrack()).catch(function () {});
         startMediaKeepalive();
+        stopPausedKeepalive();
+        lastAdvanceAt = Date.now();
       });
       a.addEventListener('pause', function () {
         setMediaPaused();
         setPlayUi(false);
         stopMediaKeepalive();
+        startPausedKeepalive();
       });
       a.addEventListener('ended', function () {
         setMediaPaused();
@@ -2313,19 +2539,23 @@ window.addEventListener('pagehide', flushListeningState);
       // the user is still "playing". False paused state makes iOS drop our
       // Now Playing card and hand controls to another app (e.g. YouTube).
       a.addEventListener('waiting', function () {
+        isBuffering = true;
         if (!a.paused) healPlaybackState();
       });
       a.addEventListener('stalled', function () {
+        isBuffering = true;
         if (!a.paused) healPlaybackState();
       });
 
       a.addEventListener('timeupdate', function () {
+        markTimeAdvance();
         syncPositionState();
         var now = Date.now();
         if (now - lastStateHeal > 2000) {
           lastStateHeal = now;
           healPlaybackState();
         }
+        if (isFrozenPlayback()) healFrozenPlayback();
       });
       a.addEventListener('loadedmetadata', syncPositionState);
     }
@@ -2344,19 +2574,33 @@ window.addEventListener('pagehide', flushListeningState);
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) return;
       var a = audioEl();
-      if (a && !a.paused && a.src) {
-        activateMediaSession(currentTrack());
-        startMediaKeepalive();
+      if (!a || !a.src) return;
+      if (!a.paused) {
+        if (isFrozenPlayback()) {
+          healFrozenPlayback();
+        } else {
+          activateMediaSession(currentTrack());
+          startMediaKeepalive();
+        }
       } else {
+        activateMediaSession(currentTrack());
+        startPausedKeepalive();
         syncPlaybackState();
         syncPositionState();
-        updateMediaMetadata(currentTrack());
+        updateMediaMetadata(currentTrack()).catch(function () {});
       }
     });
 
     window.addEventListener('pageshow', function () {
       var a = audioEl();
-      if (a && !a.paused && a.src) activateMediaSession(currentTrack());
+      if (!a || !a.src) return;
+      if (!a.paused) {
+        if (isFrozenPlayback()) healFrozenPlayback();
+        else activateMediaSession(currentTrack());
+      } else {
+        activateMediaSession(currentTrack());
+        startPausedKeepalive();
+      }
     });
 
     if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__mediaWrapped) {
@@ -2364,7 +2608,7 @@ window.addEventListener('pagehide', flushListeningState);
       app.playTrack = async function (track) {
         activateMediaSession(track);
         var result = await origPlayTrack.apply(app, arguments);
-        updateMediaMetadata(track);
+        updateMediaMetadata(track).catch(function () {});
         syncPlaybackState();
         syncPositionState();
         return result;
@@ -2377,9 +2621,12 @@ window.addEventListener('pagehide', flushListeningState);
         if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
         var el = audioEl();
         if (!el) return;
-        if (el.paused) {
-          activateMediaSession(currentTrack());
-          mediaPlay();
+        if (el.paused || isFrozenPlayback()) {
+          if (isFrozenPlayback()) healFrozenPlayback();
+          else {
+            activateMediaSession(currentTrack());
+            mediaPlay();
+          }
         } else {
           mediaPause();
         }
@@ -2397,32 +2644,6 @@ window.addEventListener('pagehide', flushListeningState);
   .detail-cover,
   .player-cover-thumb { object-fit: contain !important; }
 </style>
-<script>
-/* fankhauser-cover-fix: populate the now-playing thumbnail from the current book's cover */
-(function () {
-  window.addEventListener('DOMContentLoaded', function () {
-    function setPlayerCover() {
-      var thumb = document.getElementById('player-cover-thumb');
-      var detail = document.getElementById('detail-cover');
-      if (!thumb || !detail) return;
-      var src = detail.getAttribute('src');
-      if (src) thumb.src = src;
-    }
-
-    try {
-      if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__coverWrapped) {
-        var orig = app.playTrack;
-        app.playTrack = function () {
-          var r = orig.apply(app, arguments);
-          setTimeout(setPlayerCover, 0);
-          return r;
-        };
-        app.__coverWrapped = true;
-      }
-    } catch (e) {}
-  });
-})();
-</script>
 
 <!-- fankhauser-offline -->
 <script>
