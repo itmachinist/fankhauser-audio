@@ -14,8 +14,9 @@ run_app() {
   fi
 }
 
-echo "==> Pulling latest from origin/main..."
-run_app git -C "$APP_DIR" pull --ff-only
+echo "==> Syncing with origin/main (discards any local server edits)..."
+run_app git -C "$APP_DIR" fetch origin main
+run_app git -C "$APP_DIR" reset --hard origin/main
 
 echo "==> Writing app version..."
 COMMIT=$(run_app git -C "$APP_DIR" rev-parse --short HEAD)
