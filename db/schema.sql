@@ -49,7 +49,8 @@ CREATE TABLE playback_progress (
     user_id INTEGER REFERENCES users(id) ON DELETE CASCADE NOT NULL,
     track_id INTEGER REFERENCES tracks(id) ON DELETE CASCADE NOT NULL,
     position_seconds INTEGER NOT NULL DEFAULT 0,
-    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, track_id)
 );
 
 CREATE INDEX idx_user_library_user_id ON user_library(user_id);
