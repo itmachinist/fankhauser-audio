@@ -773,18 +773,21 @@ async function restoreListeningSession(data, autoPlay) {
         var offlineBook = await FankOffline.getBook(bookId);
         if (!offlineBook) return false;
         tracks = offlineBook.tracks || [];
+        seedBookMetaCache(bookId, offlineBook.title, data.coverPath || '');
     } else {
         var res = await apiFetch('/books/' + bookId, 'GET');
         if (!res || !res.success || !res.book) return false;
         tracks = res.book.tracks || [];
+        seedBookMetaCache(bookId, res.book.title, data.coverPath || res.book.cover_image_path || '');
     }
 
     state.currentBookId = bookId;
     state.tracksList = tracks;
-    var idx = tracks.findIndex(function (t) { return t.id === trackId; });
+    var idx = tracks.findIndex(function (t) { return t.id == trackId; });
     if (idx < 0) return false;
 
     await app.playTrack(tracks[idx], idx, position, shouldPlay);
+    applyPlayerCover(bookId);
     return true;
 }
 
@@ -805,9 +808,14 @@ async function renderContinueListening() {
     var openBtn = document.getElementById('btn-continue-open');
 
     if (cover) {
-        cover.src = continueListeningData.coverPath ? '/' + continueListeningData.coverPath : '';
+        cover.src = continueListeningData.coverPath ? coverUrlFromPath(continueListeningData.coverPath) : '';
         cover.style.display = continueListeningData.coverPath ? '' : 'none';
     }
+    seedBookMetaCache(
+        continueListeningData.bookId,
+        continueListeningData.bookTitle,
+        continueListeningData.coverPath
+    );
     if (bookEl) bookEl.textContent = continueListeningData.bookTitle;
     if (trackEl) {
         trackEl.textContent = continueListeningData.trackTitle + ' — ' + formatSeconds(continueListeningData.positionSeconds);
@@ -1414,16 +1422,45 @@ async function getBookTitle(bookId) {
      return "Unknown";
 }
 
+/** Build a usable cover URL from a DB path, blob URL, or absolute URL. */
+function coverUrlFromPath(cp) {
+    if (!cp) return '';
+    if (cp.indexOf('http') === 0 || cp.indexOf('blob:') === 0) return cp;
+    if (cp.charAt(0) === '/') return cp;
+    return '/' + cp;
+}
+
+function bookIdsMatch(a, b) {
+    return a != null && b != null && String(a) === String(b);
+}
+
+function seedBookMetaCache(bookId, title, coverPath) {
+    if (!bookId) return;
+    if (!window.bookMetaCache) window.bookMetaCache = {};
+    if (!window.bookMetaCache[bookId]) window.bookMetaCache[bookId] = {};
+    if (title) window.bookMetaCache[bookId].title = title;
+    if (coverPath) window.bookMetaCache[bookId].coverPath = coverPath;
+}
+
 /** Set player thumb + iOS artwork from bookMetaCache (not only book-detail view). */
 function applyPlayerCover(bookId) {
     var thumb = document.getElementById('player-cover-thumb');
     if (!thumb || !bookId) return;
+
+    // Continue Listening card already resolved the cover on fresh load — reuse it.
+    var continueImg = document.getElementById('continue-cover');
+    if (continueImg && continueImg.src && continueImg.style.display !== 'none'
+        && continueListeningData && bookIdsMatch(continueListeningData.bookId, bookId)) {
+        thumb.src = continueImg.src;
+        return;
+    }
+
     var cp = '';
     if (window.bookMetaCache && window.bookMetaCache[bookId]) {
         cp = window.bookMetaCache[bookId].coverPath || '';
     }
     if (!cp && typeof continueListeningData !== 'undefined' && continueListeningData
-        && continueListeningData.bookId === bookId) {
+        && bookIdsMatch(continueListeningData.bookId, bookId)) {
         cp = continueListeningData.coverPath || '';
     }
     if (!cp) {
@@ -1435,10 +1472,7 @@ function applyPlayerCover(bookId) {
         thumb.removeAttribute('src');
         return;
     }
-    if (cp.indexOf('http') !== 0 && cp.indexOf('blob:') !== 0) {
-        cp = cp.charAt(0) === '/' ? cp : '/' + cp;
-    }
-    thumb.src = cp;
+    thumb.src = coverUrlFromPath(cp);
 }
 
 // --- ADMIN MODULE ---
