@@ -29,6 +29,49 @@ $script:IncomingDir = '/home/fankadmin/incoming'
 $script:ToolPath    = '/app/library-tool.js'
 $script:Books       = @()
 $script:RemoteBusy  = $false
+$script:ActiveWorker = $null
+$script:ActiveTimer  = $null
+
+# Swallow console Ctrl+C while the GUI is open — otherwise the pipeline stops and
+# every button click throws PipelineStoppedException until you restart the script.
+function Install-CtrlCHandler {
+    [Console]::add_CancelKeyPress({
+        param($sender, $e)
+        $e.Cancel = $true
+        if ($null -eq $script:Form) { return }
+        $script:Form.BeginInvoke([Action]{
+            Append-Log 'Ctrl+C ignored. Close the window to exit, or wait for the server job to finish.'
+            if ($script:RemoteBusy) {
+                Set-Status 'Server job still running — watch the log for progress.'
+            }
+        }) | Out-Null
+    })
+}
+
+function Reset-RemoteBusyState {
+    $script:RemoteBusy = $false
+    if ($script:BtnRefresh) { $script:BtnRefresh.Enabled = $true }
+    if ($script:BtnUpload)  { $script:BtnUpload.Enabled  = $true }
+    if ($script:BtnRegister){ $script:BtnRegister.Enabled = $true }
+    if ($script:BtnNewBook) { $script:BtnNewBook.Enabled  = $true }
+}
+
+function Register-SafeClickHandler {
+    param(
+        [System.Windows.Forms.Button]$Button,
+        [scriptblock]$Action
+    )
+    $Button.Add_Click({
+        try {
+            & $Action
+        }
+        catch [System.Management.Automation.PipelineStoppedException] {
+            Reset-RemoteBusyState
+            Append-Log 'Operation interrupted (console Ctrl+C). Try again, or close and reopen the app.'
+            Set-Status 'Interrupted — ready.'
+        }
+    })
+}
 
 # ---------- remote helpers ----------
 function Invoke-Remote {
@@ -73,6 +116,7 @@ function Start-RemoteJob {
     $stderrFile = [System.IO.Path]::GetTempFileName()
 
     $worker = New-Object System.ComponentModel.BackgroundWorker
+    $script:ActiveWorker = $worker
     $worker.WorkerSupportsCancellation = $false
     $worker.add_DoWork({
         param($sender, $e)
@@ -87,6 +131,7 @@ function Start-RemoteJob {
         }
     })
     $timer = New-Object System.Windows.Forms.Timer
+    $script:ActiveTimer = $timer
     $timer.Interval = 2000
     $stderrPos = 0
     $timer.add_Tick({
@@ -105,12 +150,10 @@ function Start-RemoteJob {
     $worker.add_RunWorkerCompleted({
         param($sender, $e)
         $timer.Stop(); $timer.Dispose()
+        $script:ActiveTimer = $null
+        $script:ActiveWorker = $null
         try { Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue } catch {}
-        $script:RemoteBusy = $false
-        $script:BtnRefresh.Enabled = $true
-        $script:BtnUpload.Enabled = $true
-        $script:BtnRegister.Enabled = $true
-        $script:BtnNewBook.Enabled = $true
+        Reset-RemoteBusyState
         if ($e.Error) {
             Set-Status 'Error.'
             Append-Log ("REMOTE FAILED: " + $e.Error.Message)
@@ -421,9 +464,20 @@ function Sync-Config {
     $script:IncomingDir = $script:TbIncoming.Text.Trim()
 }
 
-$btnRefresh.Add_Click({ Refresh-Library })
-$btnUpload.Add_Click({ Sync-Config; Upload-Files })
-$btnRegister.Add_Click({ Register-Unregistered })
-$btnNewBook.Add_Click({ Sync-Config; New-Book })
+Install-CtrlCHandler
+$script:Form.Add_FormClosing({
+    param($sender, $e)
+    if ($script:RemoteBusy) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "A server operation is still running (register/scan may take a long time).`n`nClose anyway? The server job will keep running in the background.",
+            'Job in progress', 'YesNo', 'Warning')
+        if ($ans -ne 'Yes') { $e.Cancel = $true }
+    }
+})
+
+Register-SafeClickHandler $btnRefresh  { Refresh-Library }
+Register-SafeClickHandler $btnUpload   { Sync-Config; Upload-Files }
+Register-SafeClickHandler $btnRegister { Register-Unregistered }
+Register-SafeClickHandler $btnNewBook  { Sync-Config; New-Book }
 
 [void]$script:Form.ShowDialog()
