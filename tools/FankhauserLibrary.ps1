@@ -28,6 +28,7 @@ $script:NodePath    = '/usr/bin/node'                # must match `command -v no
 $script:IncomingDir = '/home/fankadmin/incoming'
 $script:ToolPath    = '/app/library-tool.js'
 $script:Books       = @()
+$script:RemoteBusy  = $false
 
 # ---------- remote helpers ----------
 function Invoke-Remote {
@@ -49,6 +50,87 @@ function Invoke-RemoteJson {
     catch { throw "Could not parse server response as JSON:`n$text" }
 }
 
+# Run a remote command off the UI thread; stderr lines are appended to the log in real time.
+function Start-RemoteJob {
+    param(
+        [string]$RemoteCmd,
+        [string]$StatusMessage,
+        [scriptblock]$OnComplete
+    )
+    if ($script:RemoteBusy) {
+        [System.Windows.Forms.MessageBox]::Show('A server operation is already running. Please wait.', 'Busy', 'OK', 'Information') | Out-Null
+        return
+    }
+    $script:RemoteBusy = $true
+    Set-Status $StatusMessage
+    $script:BtnRefresh.Enabled = $false
+    $script:BtnUpload.Enabled = $false
+    $script:BtnRegister.Enabled = $false
+    $script:BtnNewBook.Enabled = $false
+
+    $target = "$($script:User)@$($script:Server)"
+    $stdoutFile = [System.IO.Path]::GetTempFileName()
+    $stderrFile = [System.IO.Path]::GetTempFileName()
+
+    $worker = New-Object System.ComponentModel.BackgroundWorker
+    $worker.WorkerSupportsCancellation = $false
+    $worker.add_DoWork({
+        param($sender, $e)
+        $arg = $e.Argument
+        $proc = Start-Process -FilePath 'ssh' -ArgumentList @($arg.Target, $arg.RemoteCmd) `
+            -RedirectStandardOutput $arg.StdoutFile -RedirectStandardError $arg.StderrFile `
+            -NoNewWindow -PassThru -Wait
+        $e.Result = @{
+            ExitCode = $proc.ExitCode
+            Stdout = (Get-Content -LiteralPath $arg.StdoutFile -Raw -ErrorAction SilentlyContinue)
+            Stderr = (Get-Content -LiteralPath $arg.StderrFile -Raw -ErrorAction SilentlyContinue)
+        }
+    })
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 2000
+    $stderrPos = 0
+    $timer.add_Tick({
+        if (-not (Test-Path -LiteralPath $stderrFile)) { return }
+        $content = Get-Content -LiteralPath $stderrFile -Raw -ErrorAction SilentlyContinue
+        if ($null -eq $content) { return }
+        if ($content.Length -gt $stderrPos) {
+            $chunk = $content.Substring($stderrPos)
+            $stderrPos = $content.Length
+            foreach ($line in ($chunk -split "`n")) {
+                $t = $line.Trim()
+                if ($t) { Append-Log ("  server: " + $t) }
+            }
+        }
+    })
+    $worker.add_RunWorkerCompleted({
+        param($sender, $e)
+        $timer.Stop(); $timer.Dispose()
+        try { Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue } catch {}
+        $script:RemoteBusy = $false
+        $script:BtnRefresh.Enabled = $true
+        $script:BtnUpload.Enabled = $true
+        $script:BtnRegister.Enabled = $true
+        $script:BtnNewBook.Enabled = $true
+        if ($e.Error) {
+            Set-Status 'Error.'
+            Append-Log ("REMOTE FAILED: " + $e.Error.Message)
+            [System.Windows.Forms.MessageBox]::Show($e.Error.Message, 'Server error', 'OK', 'Error') | Out-Null
+            return
+        }
+        $result = $e.Result
+        if ($result.ExitCode -ne 0) {
+            $msg = if ($result.Stderr) { $result.Stderr.Trim() } else { ("ssh exit code " + $result.ExitCode) }
+            Set-Status 'Error.'
+            Append-Log ("REMOTE FAILED: " + $msg)
+            [System.Windows.Forms.MessageBox]::Show($msg, 'Server error', 'OK', 'Error') | Out-Null
+            return
+        }
+        & $OnComplete $result.Stdout
+    })
+    $timer.Start()
+    $worker.RunWorkerAsync(@{ Target = $target; RemoteCmd = $RemoteCmd; StdoutFile = $stdoutFile; StderrFile = $stderrFile })
+}
+
 function Set-Status([string]$msg) {
     $script:StatusLabel.Text = $msg
     $script:Form.Refresh()
@@ -60,69 +142,70 @@ function Append-Log([string]$msg) {
 
 # ---------- actions ----------
 function Refresh-Library {
-    try {
-        Set-Status 'Loading from server...'
-        $cmd  = "sudo $($script:NodePath) $($script:ToolPath) scan $($script:IncomingDir)"
-        $data = Invoke-RemoteJson $cmd
+    Sync-Config
+    Start-RemoteJob `
+        -RemoteCmd ("sudo $($script:NodePath) $($script:ToolPath) scan $($script:IncomingDir)") `
+        -StatusMessage 'Loading from server...' `
+        -OnComplete {
+            param([string]$Stdout)
+            try {
+                if ([string]::IsNullOrWhiteSpace($Stdout)) { throw "No response from server." }
+                $data = $Stdout | ConvertFrom-Json
+                if (-not $data.ok) { throw ("Server error: " + $data.error) }
 
-        if (-not $data.ok) { throw ("Server error: " + $data.error) }
+                $script:Books = @($data.books)
 
-        $script:Books = @($data.books)
+                $script:ColBook.Items.Clear()
+                foreach ($b in $script:Books) { [void]$script:ColBook.Items.Add(("{0}  #{1}" -f $b.title, $b.id)) }
 
-        # rebuild the Book combo column item list
-        $script:ColBook.Items.Clear()
-        foreach ($b in $script:Books) { [void]$script:ColBook.Items.Add(("{0}  #{1}" -f $b.title, $b.id)) }
+                $script:Grid.Rows.Clear()
 
-        $script:Grid.Rows.Clear()
+                foreach ($t in @($data.registered)) {
+                    $bookDisplay = "{0}  #{1}" -f $t.book_title, $t.book_id
+                    $info = ("{0} ch" -f $t.chapter_count)
+                    if ($t.duration_seconds) { $info += (", {0}" -f (Format-Duration $t.duration_seconds)) }
+                    $i = $script:Grid.Rows.Add(
+                        [System.IO.Path]::GetFileName($t.file_path),
+                        '',
+                        'Registered',
+                        $bookDisplay,
+                        $t.title,
+                        $t.track_number,
+                        $info
+                    )
+                    $row = $script:Grid.Rows[$i]
+                    $row.ReadOnly = $true
+                    $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(235, 245, 235)
+                    $row.Tag = [pscustomobject]@{ Status = 'registered'; FileName = [System.IO.Path]::GetFileName($t.file_path); TrackId = $t.track_id }
+                }
 
-        # registered tracks (read-only)
-        foreach ($t in @($data.registered)) {
-            $bookDisplay = "{0}  #{1}" -f $t.book_title, $t.book_id
-            $info = ("{0} ch" -f $t.chapter_count)
-            if ($t.duration_seconds) { $info += (", {0}" -f (Format-Duration $t.duration_seconds)) }
-            $i = $script:Grid.Rows.Add(
-                [System.IO.Path]::GetFileName($t.file_path),
-                '',
-                'Registered',
-                $bookDisplay,
-                $t.title,
-                $t.track_number,
-                $info
-            )
-            $row = $script:Grid.Rows[$i]
-            $row.ReadOnly = $true
-            $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(235, 245, 235)
-            $row.Tag = [pscustomobject]@{ Status = 'registered'; FileName = [System.IO.Path]::GetFileName($t.file_path); TrackId = $t.track_id }
+                foreach ($f in @($data.incoming)) {
+                    $defaultTitle = [System.IO.Path]::GetFileNameWithoutExtension($f.name)
+                    $i = $script:Grid.Rows.Add(
+                        $f.name,
+                        ("{0} MB" -f $f.sizeMB),
+                        'Unregistered',
+                        $null,
+                        $defaultTitle,
+                        1,
+                        'pick a book ->'
+                    )
+                    $row = $script:Grid.Rows[$i]
+                    $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(255, 248, 225)
+                    $row.Tag = [pscustomobject]@{ Status = 'incoming'; FileName = $f.name; TrackId = $null }
+                }
+
+                $orphanCount = @($data.orphans).Count
+                Set-Status ("Loaded: {0} registered, {1} unregistered, {2} orphan file(s)." -f @($data.registered).Count, @($data.incoming).Count, $orphanCount)
+                Append-Log ("Refreshed. {0} books, {1} incoming, {2} registered." -f $script:Books.Count, @($data.incoming).Count, @($data.registered).Count)
+                if ($orphanCount -gt 0) { Append-Log ("Note: {0} orphan file(s) in uploads/books with no track row." -f $orphanCount) }
+            }
+            catch {
+                Set-Status 'Error.'
+                Append-Log ("REFRESH FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Refresh failed', 'OK', 'Error') | Out-Null
+            }
         }
-
-        # incoming files (unregistered, editable)
-        foreach ($f in @($data.incoming)) {
-            $defaultTitle = [System.IO.Path]::GetFileNameWithoutExtension($f.name)
-            $i = $script:Grid.Rows.Add(
-                $f.name,
-                ("{0} MB" -f $f.sizeMB),
-                'Unregistered',
-                $null,
-                $defaultTitle,
-                1,
-                'pick a book ->'
-            )
-            $row = $script:Grid.Rows[$i]
-            $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(255, 248, 225)
-            $row.Tag = [pscustomobject]@{ Status = 'incoming'; FileName = $f.name; TrackId = $null }
-        }
-
-        # orphans (on disk under uploads/books but no DB row) - informational
-        $orphanCount = @($data.orphans).Count
-        Set-Status ("Loaded: {0} registered, {1} unregistered, {2} orphan file(s)." -f @($data.registered).Count, @($data.incoming).Count, $orphanCount)
-        Append-Log ("Refreshed. {0} books, {1} incoming, {2} registered." -f $script:Books.Count, @($data.incoming).Count, @($data.registered).Count)
-        if ($orphanCount -gt 0) { Append-Log ("Note: {0} orphan file(s) in uploads/books with no track row." -f $orphanCount) }
-    }
-    catch {
-        Set-Status 'Error.'
-        Append-Log ("REFRESH FAILED: " + $_.Exception.Message)
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Refresh failed', 'OK', 'Error') | Out-Null
-    }
 }
 
 function Upload-Files {
@@ -150,6 +233,7 @@ function Upload-Files {
 }
 
 function Register-Unregistered {
+    Sync-Config
     $batch = New-Object System.Collections.ArrayList
     foreach ($row in $script:Grid.Rows) {
         if ($null -eq $row.Tag) { continue }
@@ -169,28 +253,37 @@ function Register-Unregistered {
         return
     }
 
-    if ([System.Windows.Forms.MessageBox]::Show(("Register {0} file(s)?" -f $batch.Count), 'Confirm', 'YesNo', 'Question') -ne 'Yes') { return }
+    if ([System.Windows.Forms.MessageBox]::Show(
+            ("Register {0} file(s)?`n`nLarge stereo m4b files are transcoded on the server (often 15–45 min per book). The window stays responsive; watch the log for ffmpeg progress." -f $batch.Count),
+            'Confirm', 'YesNo', 'Question') -ne 'Yes') { return }
 
-    try {
-        Set-Status ("Registering {0} file(s)..." -f $batch.Count)
-        $json = @($batch) | ConvertTo-Json -Depth 10 -Compress
-        $b64  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
-        $cmd  = "sudo $($script:NodePath) $($script:ToolPath) register $($script:IncomingDir) $b64"
-        $data = Invoke-RemoteJson $cmd
+    Sync-Config
+    $json = @($batch) | ConvertTo-Json -Depth 10 -Compress
+    $b64  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+    $cmd  = "sudo $($script:NodePath) $($script:ToolPath) register $($script:IncomingDir) $b64"
 
-        if (-not $data.ok) { throw ("Server error: " + $data.error) }
+    Start-RemoteJob `
+        -RemoteCmd $cmd `
+        -StatusMessage ("Registering {0} file(s) — see log for server progress..." -f $batch.Count) `
+        -OnComplete {
+            param([string]$Stdout)
+            try {
+                if ([string]::IsNullOrWhiteSpace($Stdout)) { throw "No response from server." }
+                $data = $Stdout | ConvertFrom-Json
+                if (-not $data.ok) { throw ("Server error: " + $data.error) }
 
-        foreach ($r in @($data.results)) {
-            if ($r.ok) { Append-Log ("OK    {0}  (track {1}, {2} chapters)" -f $r.file, $r.trackId, $r.chapterCount) }
-            else       { Append-Log ("FAIL  {0}  - {1}" -f $r.file, $r.error) }
+                foreach ($r in @($data.results)) {
+                    if ($r.ok) { Append-Log ("OK    {0}  (track {1}, {2} chapters, {3})" -f $r.file, $r.trackId, $r.chapterCount, $r.optimizeAction) }
+                    else       { Append-Log ("FAIL  {0}  - {1}" -f $r.file, $r.error) }
+                }
+                Set-Status 'Register complete. Refreshing...'
+                Refresh-Library
+            }
+            catch {
+                Append-Log ("REGISTER FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Register failed', 'OK', 'Error') | Out-Null
+            }
         }
-        Set-Status 'Register complete. Refreshing...'
-        Refresh-Library
-    }
-    catch {
-        Append-Log ("REGISTER FAILED: " + $_.Exception.Message)
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Register failed', 'OK', 'Error') | Out-Null
-    }
 }
 
 function New-Book {
@@ -248,6 +341,7 @@ $script:TbIncoming = Add-Field 'Incoming dir'      $script:IncomingDir 3 0
 
 $btnRefresh = New-Object System.Windows.Forms.Button
 $btnRefresh.Text = 'Load from server'; $btnRefresh.Dock = 'Fill'
+$script:BtnRefresh = $btnRefresh
 $top.Controls.Add($btnRefresh, 0, 1)
 $top.SetColumnSpan($btnRefresh, 4)
 # (added to the form later, in correct dock order)
@@ -295,10 +389,13 @@ $bottom.Dock = 'Bottom'; $bottom.Height = 150
 
 $btnUpload = New-Object System.Windows.Forms.Button
 $btnUpload.Text = 'Upload file(s)...'; $btnUpload.Location = '8,8'; $btnUpload.Size = '120,28'
+$script:BtnUpload = $btnUpload
 $btnRegister = New-Object System.Windows.Forms.Button
 $btnRegister.Text = 'Register all unregistered'; $btnRegister.Location = '136,8'; $btnRegister.Size = '170,28'
+$script:BtnRegister = $btnRegister
 $btnNewBook = New-Object System.Windows.Forms.Button
 $btnNewBook.Text = 'New book...'; $btnNewBook.Location = '314,8'; $btnNewBook.Size = '100,28'
+$script:BtnNewBook = $btnNewBook
 
 $script:StatusLabel = New-Object System.Windows.Forms.Label
 $script:StatusLabel.Text = 'Ready.'; $script:StatusLabel.Location = '8,44'; $script:StatusLabel.AutoSize = $true
@@ -324,9 +421,9 @@ function Sync-Config {
     $script:IncomingDir = $script:TbIncoming.Text.Trim()
 }
 
-$btnRefresh.Add_Click({ Sync-Config; Refresh-Library })
+$btnRefresh.Add_Click({ Refresh-Library })
 $btnUpload.Add_Click({ Sync-Config; Upload-Files })
-$btnRegister.Add_Click({ Sync-Config; Register-Unregistered })
+$btnRegister.Add_Click({ Register-Unregistered })
 $btnNewBook.Add_Click({ Sync-Config; New-Book })
 
 [void]$script:Form.ShowDialog()

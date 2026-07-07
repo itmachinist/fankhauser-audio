@@ -147,12 +147,20 @@ async function cmdRegister(incomingDir, b64) {
             fs.copyFileSync(src, dest);
             matchOwner(dest);
 
+            // Probe chapters/duration before transcode — ffmpeg re-encode strips chapter metadata.
+            process.stderr.write(`register: probing ${safeName}...\n`);
+            const meta = await extractMeta(dest, safeName);
+
+            process.stderr.write(`register: optimizing ${safeName}...\n`);
             const opt = await optimizeAudioFile(dest);
             const finalAbs = opt.path;
             const finalName = path.basename(finalAbs);
-
-            const meta = await extractMeta(finalAbs, safeName);
             const enc = opt.probe;
+
+            // If transcode ran, duration may change; re-probe duration only (keep pre-transcode chapters).
+            if (opt.changed && enc.durationSeconds != null) {
+                meta.durationSeconds = enc.durationSeconds;
+            }
 
             const ins = await pool.query(
                 `INSERT INTO tracks (book_id, title, track_number, file_path, duration_seconds, chapters,
