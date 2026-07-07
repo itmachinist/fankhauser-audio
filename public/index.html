@@ -1071,6 +1071,7 @@ const app = {
         updateActiveTrackRow(index || 0);
 
         var bookTitle = state.currentBookId ? await getBookTitle(state.currentBookId) : '';
+        applyPlayerCover(state.currentBookId);
         var coverPath = (window.bookMetaCache && state.currentBookId && window.bookMetaCache[state.currentBookId])
             ? window.bookMetaCache[state.currentBookId].coverPath : '';
         saveListeningSession({
@@ -1221,7 +1222,14 @@ async function libraryLoad() {
     const res = await apiFetch('/books', 'GET');
     if(res && res.success && Array.isArray(res.books)) {
         grid.innerHTML = '';
-        res.books.forEach(book => renderBookCard(book));
+        if (!window.bookMetaCache) window.bookMetaCache = {};
+        res.books.forEach(book => {
+            window.bookMetaCache[book.id] = {
+                title: book.title,
+                coverPath: book.cover_image_path || ''
+            };
+            renderBookCard(book);
+        });
     } else {
         if(grid) grid.innerHTML = '<p style="color:var(--text-muted)">Failed to load library.</p>';
     }
@@ -1404,6 +1412,33 @@ async function getBookTitle(bookId) {
          return res.book.title;
      }
      return "Unknown";
+}
+
+/** Set player thumb + iOS artwork from bookMetaCache (not only book-detail view). */
+function applyPlayerCover(bookId) {
+    var thumb = document.getElementById('player-cover-thumb');
+    if (!thumb || !bookId) return;
+    var cp = '';
+    if (window.bookMetaCache && window.bookMetaCache[bookId]) {
+        cp = window.bookMetaCache[bookId].coverPath || '';
+    }
+    if (!cp && typeof continueListeningData !== 'undefined' && continueListeningData
+        && continueListeningData.bookId === bookId) {
+        cp = continueListeningData.coverPath || '';
+    }
+    if (!cp) {
+        var detail = document.getElementById('detail-cover');
+        var ds = detail ? (detail.getAttribute('src') || '') : '';
+        if (ds) cp = ds;
+    }
+    if (!cp) {
+        thumb.removeAttribute('src');
+        return;
+    }
+    if (cp.indexOf('http') !== 0 && cp.indexOf('blob:') !== 0) {
+        cp = cp.charAt(0) === '/' ? cp : '/' + cp;
+    }
+    thumb.src = cp;
 }
 
 // --- ADMIN MODULE ---
@@ -2161,11 +2196,32 @@ window.addEventListener('pagehide', flushListeningState);
 
   function coverArtworkUrl() {
     var thumb = document.getElementById('player-cover-thumb');
-    var detail = document.getElementById('detail-cover');
-    var src = (thumb && thumb.getAttribute('src')) || (detail && detail.getAttribute('src')) || '';
+    var src = (thumb && thumb.src) ? thumb.src : '';
+    if (!src || src === window.location.href) {
+      var detail = document.getElementById('detail-cover');
+      src = (detail && detail.getAttribute('src')) || '';
+    }
+    if (!src && typeof state !== 'undefined' && state.currentBookId && window.bookMetaCache) {
+      var cp = window.bookMetaCache[state.currentBookId]
+        ? window.bookMetaCache[state.currentBookId].coverPath : '';
+      if (cp && cp.indexOf('http') !== 0 && cp.indexOf('blob:') !== 0) {
+        src = cp.charAt(0) === '/' ? cp : '/' + cp;
+      } else if (cp) {
+        src = cp;
+      }
+    }
     if (!src) return [];
-    var abs = src.indexOf('http') === 0 ? src : (window.location.origin + (src.charAt(0) === '/' ? src : '/' + src));
-    return [{ src: abs, sizes: '96x96', type: 'image/jpeg' }];
+    var abs = src.indexOf('http') === 0 || src.indexOf('blob:') === 0
+      ? src
+      : (window.location.origin + (src.charAt(0) === '/' ? src : '/' + src));
+    if (abs.indexOf('blob:') === 0) return [];
+    var ext = abs.split('.').pop().toLowerCase().split('?')[0];
+    var mime = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }[ext] || 'image/jpeg';
+    return [
+      { src: abs, sizes: '96x96', type: mime },
+      { src: abs, sizes: '256x256', type: mime },
+      { src: abs, sizes: '512x512', type: mime }
+    ];
   }
 
   function updateMediaMetadata(track) {
@@ -2398,23 +2454,20 @@ window.addEventListener('pagehide', flushListeningState);
   .player-cover-thumb { object-fit: contain !important; }
 </style>
 <script>
-/* fankhauser-cover-fix: populate the now-playing thumbnail from the current book's cover */
+/* fankhauser-cover-fix: populate the now-playing thumbnail from book metadata */
 (function () {
   window.addEventListener('DOMContentLoaded', function () {
-    function setPlayerCover() {
-      var thumb = document.getElementById('player-cover-thumb');
-      var detail = document.getElementById('detail-cover');
-      if (!thumb || !detail) return;
-      var src = detail.getAttribute('src');
-      if (src) thumb.src = src;
-    }
-
     try {
       if (typeof app !== 'undefined' && app && typeof app.playTrack === 'function' && !app.__coverWrapped) {
         var orig = app.playTrack;
-        app.playTrack = function () {
-          var r = orig.apply(app, arguments);
-          setTimeout(setPlayerCover, 0);
+        app.playTrack = async function () {
+          var r = await orig.apply(app, arguments);
+          if (typeof applyPlayerCover === 'function') applyPlayerCover(state.currentBookId);
+          if (typeof window.__fankActivateMediaSession === 'function') {
+            var idx = state.tracksList ? state.tracksList.findIndex(function (t) { return t.id === state.currentTrackId; }) : -1;
+            var track = idx >= 0 ? state.tracksList[idx] : null;
+            if (track) window.__fankActivateMediaSession(track);
+          }
           return r;
         };
         app.__coverWrapped = true;
