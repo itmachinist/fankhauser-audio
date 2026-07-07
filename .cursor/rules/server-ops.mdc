@@ -56,7 +56,7 @@ Or if script missing:
 
 ```bash
 echo 'SHELL=/bin/bash
-*/5 * * * * appuser flock -n /tmp/fankhauser-deploy.lock /app/scripts/auto-deploy.sh >> /home/appuser/deploy.log 2>&1' | sudo tee /etc/cron.d/fankhauser-auto-deploy
+*/5 * * * * appuser flock -n /home/appuser/fankhauser-deploy.lock /app/scripts/auto-deploy.sh >> /home/appuser/deploy.log 2>&1' | sudo tee /etc/cron.d/fankhauser-auto-deploy
 ```
 
 ## Users

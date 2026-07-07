@@ -88,9 +88,22 @@ for f in "$APP_DIR/deploy.sh" "$APP_DIR/scripts/auto-deploy.sh"; do
   fi
 done
 
+section "Deploy lock file"
+LOCK_FILE=/home/appuser/fankhauser-deploy.lock
+OLD_LOCK=/tmp/fankhauser-deploy.lock
+if [ -f "$OLD_LOCK" ]; then
+  echo "WARNING: $OLD_LOCK exists (often owned by root — breaks appuser cron)"
+  ls -la "$OLD_LOCK" 2>/dev/null || true
+fi
+if [ -f "$LOCK_FILE" ]; then
+  ls -la "$LOCK_FILE"
+else
+  echo "OK: $LOCK_FILE not present (flock will create on first run)"
+fi
+
 section "Deploy log (last 30 lines)"
 if [ -f "$LOG_FILE" ]; then
-  tail -30 "$LOG_FILE"
+  sudo tail -30 "$LOG_FILE" 2>/dev/null || tail -30 "$LOG_FILE" 2>/dev/null || echo "Cannot read $LOG_FILE (try: sudo tail $LOG_FILE)"
 else
   echo "No log yet at $LOG_FILE (cron may never have run as appuser)"
 fi
@@ -104,6 +117,10 @@ fi
 
 section "Quick fix"
 cat <<'EOF'
+If log shows 'flock: Permission denied' on /tmp/fankhauser-deploy.lock:
+  sudo rm -f /tmp/fankhauser-deploy.lock
+  sudo bash /app/scripts/install-auto-deploy-cron.sh
+
 If BEHIND and cron is missing or runs as fankadmin:
   sudo bash /app/scripts/install-auto-deploy-cron.sh
 

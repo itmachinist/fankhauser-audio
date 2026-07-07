@@ -11,6 +11,7 @@ fi
 APP_DIR=/app
 CRON_FILE=/etc/cron.d/fankhauser-auto-deploy
 LOG_FILE=/home/appuser/deploy.log
+LOCK_FILE=/home/appuser/fankhauser-deploy.lock
 
 echo "==> Ensuring deploy scripts are executable..."
 chmod +x "$APP_DIR/deploy.sh" "$APP_DIR/scripts/auto-deploy.sh" "$APP_DIR/scripts/check-deploy-status.sh"
@@ -23,19 +24,24 @@ else
   echo "    fankadmin crontab OK (no deploy entries)"
 fi
 
+echo "==> Removing stale /tmp lock (wrong owner blocks appuser cron)..."
+rm -f /tmp/fankhauser-deploy.lock
+
 echo "==> Installing $CRON_FILE (runs as appuser, no sudo password)..."
 cat > "$CRON_FILE" <<EOF
 # Fankhauser Audio — auto-deploy from GitHub every 5 minutes
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-*/5 * * * * appuser flock -n /tmp/fankhauser-deploy.lock /app/scripts/auto-deploy.sh >> $LOG_FILE 2>&1
+*/5 * * * * appuser flock -n $LOCK_FILE /app/scripts/auto-deploy.sh >> $LOG_FILE 2>&1
 EOF
 chmod 644 "$CRON_FILE"
 
-echo "==> Ensuring deploy log exists..."
+echo "==> Ensuring deploy log and lock dir exist..."
 touch "$LOG_FILE"
 chown appuser:appuser "$LOG_FILE"
+touch "$LOCK_FILE"
+chown appuser:appuser "$LOCK_FILE"
 
 echo "==> Testing git fetch as appuser..."
 if sudo -u appuser git -C "$APP_DIR" fetch origin main; then
