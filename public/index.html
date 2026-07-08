@@ -2332,6 +2332,13 @@ window.addEventListener('pagehide', flushListeningState);
  * Paused + backgrounded: iOS may suspend the tab and drop Now Playing unless
  * the session stays registered. Enable logs with ?mediaDebug=1 or
  * localStorage.setItem('fankMediaDebug','1').
+ *
+ * POSITION FLICKER ROOT CAUSE (WebKit MediaElementSession.cpp): when ANY
+ * HTMLMediaElement's time changes, WebKit pushes that element's currentTime into
+ * setPositionState. A second playing <audio> at ~0s fights #audio-player and
+ * makes lock-screen scrubber jump to the start (songbirdweb experiment #7).
+ * Fix: only #audio-player may be active; never play the session anchor; never
+ * call setPositionState from timeupdate — WebKit owns position during playback.
  */
 (function () {
   var lastTrack = null;
@@ -2348,6 +2355,7 @@ window.addEventListener('pagehide', flushListeningState);
   var userWantsPlay = false;
   var lastPositionStateAt = 0;
   var lastPositionStatePos = -1;
+  var durationPublished = false;
 
   // ~0.5s silent MP3 — WebKit needs a second audio element in DOM for remote
   // controls while the page is suspended (bugs.webkit.org/show_bug.cgi?id=261554).
@@ -2380,7 +2388,8 @@ window.addEventListener('pagehide', flushListeningState);
     sessionAnchor = document.createElement('audio');
     sessionAnchor.src = 'data:audio/mp3;base64,' + SILENT_MP3;
     sessionAnchor.volume = 0.01;
-    sessionAnchor.loop = true;
+    sessionAnchor.muted = true;
+    sessionAnchor.loop = false;
     sessionAnchor.preload = 'auto';
     sessionAnchor.setAttribute('playsinline', 'true');
     sessionAnchor.setAttribute('webkit-playsinline', 'true');
@@ -2391,25 +2400,10 @@ window.addEventListener('pagehide', flushListeningState);
     return sessionAnchor;
   }
 
-  function startSessionAnchor() {
-    var anchor = ensureSessionAnchor();
-    try {
-      if (anchor.paused) {
-        var p = anchor.play();
-        if (p && p.catch) p.catch(function (e) { logMediaDebug('anchor play rejected', e); });
-      }
-    } catch (e) {
-      logMediaDebug('anchor play error', e);
-    }
-  }
-
+  /** Second <audio> must never play — WebKit unions all elements for position/state (songbirdweb #7). */
   function stopSessionAnchor() {
     if (!sessionAnchor) return;
     try { sessionAnchor.pause(); } catch (e) { /* ignore */ }
-  }
-
-  function wakeSessionAnchor() {
-    startSessionAnchor();
   }
 
   function currentTrack() {
@@ -2458,11 +2452,14 @@ window.addEventListener('pagehide', flushListeningState);
     playbackClock.duration = dur;
     playbackClock.rate = (a && a.playbackRate) || 1;
     playbackClock.playing = !!playing;
-    if (pos <= 0) lastPositionStatePos = -1;
+    if (pos <= 0) {
+      lastPositionStatePos = -1;
+      durationPublished = false;
+    }
     if (a && isFinite(pos) && pos > 0) {
       applyAudioPosition(a, pos);
     }
-    syncPositionStateAt(pos, true);
+    publishNowPlayingTimeline(true);
     updatePlayerUiPosition(pos);
   }
 
@@ -2510,32 +2507,42 @@ window.addEventListener('pagehide', flushListeningState);
     }
   }
 
-  function syncPositionStateAt(position, force) {
+  /** Publish duration + position once on discrete events. Never on timeupdate — WebKit
+   *  already pushes #audio-player currentTime via MediaElementSession.cpp; JS updates fight it. */
+  function publishNowPlayingTimeline(force) {
     if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
     var a = audioEl();
-    var duration = (a && isFinite(a.duration)) ? a.duration : playbackClock.duration;
-    if (!isFinite(duration) || duration <= 0 || !isFinite(position)) return;
-    var pos = Math.min(Math.max(0, position), duration);
-    var now = Date.now();
-    if (!force) {
-      if (now - lastPositionStateAt < 1000) return;
-      if (lastPositionStatePos >= 0 && Math.abs(pos - lastPositionStatePos) < 1.5) return;
-      // iOS flickers if we publish a spurious jump back to the start.
-      if (pos < 5 && lastPositionStatePos > 60) return;
+    if (!a || !isFinite(a.duration) || a.duration <= 0) return;
+    if (!force && durationPublished) return;
+
+    var pos;
+    if (document.hidden && playbackClock.updatedAt > 0) {
+      pos = getPlaybackPosition();
+    } else if (isFinite(a.currentTime)) {
+      pos = a.currentTime;
+    } else {
+      pos = getPlaybackPosition();
     }
-    lastPositionStateAt = now;
+    if (!isFinite(pos) || pos < 0) return;
+    if (pos < 5 && lastPositionStatePos > 60) return;
+
+    pos = Math.min(Math.max(0, pos), a.duration);
+    lastPositionStateAt = Date.now();
     lastPositionStatePos = pos;
+    durationPublished = true;
     try {
       navigator.mediaSession.setPositionState({
-        duration: duration,
-        playbackRate: (a && a.playbackRate) || playbackClock.rate || 1,
+        duration: a.duration,
+        playbackRate: a.playbackRate || 1,
         position: pos
       });
+      logMediaDebug('position published', { pos: pos, dur: a.duration, hidden: document.hidden });
     } catch (e) { /* ignore */ }
   }
 
   function syncPositionState(force) {
-    syncPositionStateAt(getPlaybackPosition(), !!force);
+    if (force === false) return;
+    publishNowPlayingTimeline(true);
   }
 
   function applyAudioPosition(a, next) {
@@ -2554,7 +2561,7 @@ window.addEventListener('pagehide', flushListeningState);
     if (!isFinite(duration) || duration <= 0) return false;
 
     claimIOSPlayback();
-    startSessionAnchor();
+    stopSessionAnchor();
 
     var from = getPlaybackPosition();
     var next = Math.max(0, Math.min(duration, targetSeconds));
@@ -2570,8 +2577,9 @@ window.addEventListener('pagehide', flushListeningState);
     remoteSeekUntil = Date.now() + 600;
 
     applyAudioPosition(a, next);
-    syncPositionStateAt(next, true);
     updatePlayerUiPosition(next);
+    lastPositionStatePos = next;
+    playbackClock.position = next;
 
     if (keepPlaying) {
       setMediaPlaying();
@@ -2580,11 +2588,15 @@ window.addEventListener('pagehide', flushListeningState);
       if (p && p.then) {
         p.then(function () {
           tickPlaybackClock();
-          syncPositionStateAt(next, true);
+          stopSessionAnchor();
+          publishNowPlayingTimeline(true);
         }).catch(function (e) {
           logMediaDebug('seek play() rejected', e);
         });
       }
+    } else {
+      stopSessionAnchor();
+      publishNowPlayingTimeline(true);
     }
     return true;
   }
@@ -2669,7 +2681,7 @@ window.addEventListener('pagehide', flushListeningState);
     }
 
     claimIOSPlayback();
-    wakeSessionAnchor();
+    stopSessionAnchor();
     activateMediaSession(currentTrack());
     playWithIOSRecovery(a, pos);
   }
@@ -2691,7 +2703,8 @@ window.addEventListener('pagehide', flushListeningState);
         logMediaDebug('play ok', { hidden: document.hidden, time: savedTime });
         setMediaPlaying();
         setPlayUi(true);
-        syncPositionState();
+        publishNowPlayingTimeline(true);
+        stopSessionAnchor();
         startMediaKeepalive();
       }).catch(function (e) {
         logMediaDebug('play failed, trying reload recovery', e);
@@ -2708,17 +2721,17 @@ window.addEventListener('pagehide', flushListeningState);
             a.currentTime = savedTime;
           }
           claimIOSPlayback();
-          wakeSessionAnchor();
+          stopSessionAnchor();
           bindMediaSessionHandlers();
           updateMediaMetadata(currentTrack());
-          syncPositionState();
+          publishNowPlayingTimeline(true);
           var p2 = a.play();
           if (p2 && p2.then) {
             p2.then(function () {
               logMediaDebug('play ok after reload');
               setMediaPlaying();
               setPlayUi(true);
-              syncPositionState();
+              publishNowPlayingTimeline(true);
               startMediaKeepalive();
             }).catch(onPlayFailed);
           } else {
@@ -2742,7 +2755,7 @@ window.addEventListener('pagehide', flushListeningState);
     setPlayUi(false);
     bindMediaSessionHandlers();
     updateMediaMetadata(currentTrack());
-    syncPositionState();
+    publishNowPlayingTimeline(true);
     maintainPausedSession();
   }
 
@@ -2775,8 +2788,8 @@ window.addEventListener('pagehide', flushListeningState);
         mediaPause();
         return;
       }
+      stopSessionAnchor();
       claimIOSPlayback();
-      wakeSessionAnchor();
       activateMediaSession(currentTrack());
       mediaPlay();
     });
@@ -2839,9 +2852,8 @@ window.addEventListener('pagehide', flushListeningState);
       var a = audioEl();
       if (!a || !a.src) return;
       claimIOSPlayback();
-      if (!a.paused) startSessionAnchor();
-      // Metadata refresh here makes iOS Now Playing flicker — only sync position.
-      syncPositionState(false);
+      stopSessionAnchor();
+      bindMediaSessionHandlers();
       if (!document.hidden) healPlaybackState();
       logMediaDebug('keepalive', { hidden: document.hidden, paused: a.paused, pos: getPlaybackPosition(), state: navigator.mediaSession && navigator.mediaSession.playbackState });
     }, keepaliveMs);
@@ -2862,7 +2874,7 @@ window.addEventListener('pagehide', flushListeningState);
     }
     bindMediaSessionHandlers();
     updateMediaMetadata(currentTrack());
-    syncPositionState();
+    publishNowPlayingTimeline(true);
     setMediaPaused();
     startMediaKeepalive();
   }
@@ -2889,10 +2901,10 @@ window.addEventListener('pagehide', flushListeningState);
   function refreshPausedBackgroundSession() {
     var a = audioEl();
     if (!a || !a.src) return;
-    startSessionAnchor();
+    stopSessionAnchor();
     bindMediaSessionHandlers();
     updateMediaMetadata(currentTrack());
-    syncPositionState();
+    publishNowPlayingTimeline(true);
     healPlaybackState();
     if (a.paused) {
       setMediaPaused();
@@ -2911,7 +2923,7 @@ window.addEventListener('pagehide', flushListeningState);
         playbackClock.playing = true;
         setMediaPlaying();
         setPlayUi(true);
-        startSessionAnchor();
+        stopSessionAnchor();
         startMediaKeepalive();
       });
       a.addEventListener('playing', function () {
@@ -2921,8 +2933,8 @@ window.addEventListener('pagehide', flushListeningState);
         bindMediaSessionHandlers();
         setMediaPlaying();
         setPlayUi(true);
-        startSessionAnchor();
-        syncPositionState();
+        stopSessionAnchor();
+        publishNowPlayingTimeline(true);
         startMediaKeepalive();
       });
       a.addEventListener('pause', function () {
@@ -2937,7 +2949,8 @@ window.addEventListener('pagehide', flushListeningState);
         userWantsPlay = false;
         setMediaPaused();
         setPlayUi(false);
-        startSessionAnchor();
+        stopSessionAnchor();
+        publishNowPlayingTimeline(true);
         if (!a.src) stopMediaKeepalive();
         else maintainPausedSession();
       });
@@ -2966,14 +2979,13 @@ window.addEventListener('pagehide', flushListeningState);
             healPlaybackState();
           }
         }
-        if (!document.hidden || playbackClock.playing) {
-          syncPositionState(false);
-        }
+        // Position: WebKit syncs from #audio-player only — never call setPositionState here.
       });
       a.addEventListener('loadedmetadata', function () {
         tickPlaybackClock();
         lastPositionStatePos = -1;
-        syncPositionState(true);
+        durationPublished = false;
+        publishNowPlayingTimeline(true);
       });
     }
 
@@ -2999,7 +3011,7 @@ window.addEventListener('pagehide', flushListeningState);
       if (!a || !a.src) return;
       logMediaDebug('page background', { paused: a.paused });
       setKeepaliveInterval(5000);
-      ensureSessionAnchor();
+      stopSessionAnchor();
       refreshPausedBackgroundSession();
     }
 
@@ -3008,9 +3020,10 @@ window.addEventListener('pagehide', flushListeningState);
       var a = audioEl();
       if (!a || !a.src) return;
       logMediaDebug('page foreground', { paused: a.paused });
-      wakeSessionAnchor();
+      stopSessionAnchor();
       if (!a.paused) {
         activateMediaSession(currentTrack());
+        publishNowPlayingTimeline(true);
         startMediaKeepalive();
       } else {
         refreshPausedBackgroundSession();
@@ -3038,7 +3051,7 @@ window.addEventListener('pagehide', flushListeningState);
         var result = await origPlayTrack.apply(app, arguments);
         updateMediaMetadata(track);
         syncPlaybackState();
-        syncPositionState();
+        publishNowPlayingTimeline(true);
         return result;
       };
       app.__mediaWrapped = true;
