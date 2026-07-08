@@ -299,6 +299,11 @@
       });
     },
 
+    /** Blob URL if already in memory — safe to read synchronously on tap (iOS gesture). */
+    getCachedBlobUrl: function (trackId) {
+      return blobUrlCache[String(trackId)] || null;
+    },
+
     revokeTrackBlobUrl: revokeBlobUrl,
 
     getStorageSummary: function () {
