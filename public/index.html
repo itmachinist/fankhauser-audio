@@ -2357,7 +2357,8 @@ window.addEventListener('pagehide', flushListeningState);
  * - On pause: freeze position in pinnedPosition BEFORE pause(); re-apply to element after
  * - While paused: getPlaybackPosition() returns pinnedPosition only (no extrapolation)
  * - Never swap src to silent audio (that plays from 0 → lock screen shows 0 counting up)
- * - Session anchor: hidden+paused keepalive only (stopped while main audio plays)
+ * - Play button capture listener must NOT call syncPlaybackState before play()
+ *   (v1.0.26 fixed togglePlay wrapper only; capture handler was still forcing paused)
  * - On play: seek element to pinned/clock position, then play(); reload on failure
  *
  * Debug: ?mediaDebug=1
@@ -2724,15 +2725,21 @@ window.addEventListener('pagehide', flushListeningState);
     }
   }
 
+  function endPlaySetup() {
+    pauseHandlerActive = false;
+  }
+
   function mediaPlayAt(explicitPosition) {
     var a = audioEl();
     if (!a || !a.src) return;
-    if (typeof state !== 'undefined' && !state.isLoadedMetadata && a.readyState < 1) return;
+    var hasMeta = a.readyState >= 1;
+    if (typeof state !== 'undefined' && !state.isLoadedMetadata && !hasMeta) return;
 
     var targetPos = isFinite(explicitPosition) && explicitPosition >= 0
       ? explicitPosition
       : getPlaybackPosition();
 
+    pauseHandlerActive = true;
     userWantsPlay = true;
     clearPin();
     playbackClock.playing = true;
@@ -2760,12 +2767,12 @@ window.addEventListener('pagehide', flushListeningState);
       playbackClock.position = savedTime;
       playbackClock.updatedAt = Date.now();
       playbackClock.playing = true;
-      if (savedTime > 0) applyAudioPosition(a, savedTime);
     }
     var p = a.play();
     if (p && p.then) {
       p.then(function () {
         logMediaDebug('play ok', { hidden: document.hidden, time: savedTime });
+        endPlaySetup();
         playbackClock.playing = true;
         setMediaPlaying();
         setPlayUi(true);
@@ -2794,6 +2801,7 @@ window.addEventListener('pagehide', flushListeningState);
           if (p2 && p2.then) {
             p2.then(function () {
               logMediaDebug('play ok after reload');
+              endPlaySetup();
               playbackClock.playing = true;
               setMediaPlaying();
               setPlayUi(true);
@@ -2801,6 +2809,7 @@ window.addEventListener('pagehide', flushListeningState);
               startMediaKeepalive();
             }).catch(onPlayFailed);
           } else {
+            endPlaySetup();
             setMediaPlaying();
             setPlayUi(true);
             startMediaKeepalive();
@@ -2808,6 +2817,7 @@ window.addEventListener('pagehide', flushListeningState);
         }, { once: true });
       });
     } else {
+      endPlaySetup();
       setMediaPlaying();
       setPlayUi(true);
       startMediaKeepalive();
@@ -2817,6 +2827,7 @@ window.addEventListener('pagehide', flushListeningState);
   function onPlayFailed(e) {
     console.error('Play failed', e);
     logMediaDebug('play failed permanently', e);
+    endPlaySetup();
     userWantsPlay = false;
     pinPausedPosition();
     setMediaPaused();
@@ -2859,7 +2870,7 @@ window.addEventListener('pagehide', flushListeningState);
         return;
       }
       claimIOSPlayback();
-      activateMediaSession(currentTrack());
+      activateMediaSession(currentTrack(), { skipStateSync: true });
       mediaPlay();
     });
 
@@ -2977,7 +2988,6 @@ window.addEventListener('pagehide', flushListeningState);
   function primeMediaSessionOnGesture() {
     if (sessionPrimed) return;
     sessionPrimed = true;
-    ensureSessionAnchor();
     bindMediaSessionHandlers();
     logMediaDebug('session primed on user gesture');
   }
@@ -3001,6 +3011,7 @@ window.addEventListener('pagehide', flushListeningState);
 
       a.addEventListener('play', function () {
         clearPin();
+        endPlaySetup();
         userWantsPlay = true;
         playbackClock.playing = true;
         stopSessionAnchor();
@@ -3086,7 +3097,6 @@ window.addEventListener('pagehide', flushListeningState);
     if (btn) {
       btn.addEventListener('click', function () {
         primeMediaSessionOnGesture();
-        activateMediaSession(currentTrack());
       }, true);
     }
 
@@ -3185,7 +3195,11 @@ window.addEventListener('pagehide', flushListeningState);
           if (typeof window.__fankActivateMediaSession === 'function') {
             var idx = state.tracksList ? state.tracksList.findIndex(function (t) { return t.id === state.currentTrackId; }) : -1;
             var track = idx >= 0 ? state.tracksList[idx] : null;
-            if (track) window.__fankActivateMediaSession(track);
+            if (track) {
+              var playOpts = (typeof state !== 'undefined' && state.playing)
+                ? { skipStateSync: true } : undefined;
+              window.__fankActivateMediaSession(track, playOpts);
+            }
           }
           return r;
         };
