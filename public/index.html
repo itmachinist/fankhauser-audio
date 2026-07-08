@@ -197,6 +197,12 @@
             flex-shrink: 0;
             min-width: 0;
         }
+        .player-row-transport {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
         .player-row-2 {
             flex: 1;
             min-width: 0;
@@ -216,8 +222,9 @@
         .player-track-info h4 { font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 0; }
         .player-book-title { font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-        /* Fixed center: controls */
-        .player-controls { display: flex; align-items: center; gap: 16px; flex-shrink: 0; }
+        /* Fixed center: transport */
+        .player-row-transport { display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+        .player-controls { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
         .play-btn { font-size: 1.4rem; background: none; color: var(--accent); }
 
         /* Flexible: seek bar */
@@ -239,7 +246,7 @@
         @media (max-width: 600px) {
             :root {
                 --sidebar-width: 0px;
-                --player-height: 188px;
+                --player-height: 200px;
             }
 
             body { flex-direction: column; overflow: hidden; overflow-x: hidden; }
@@ -304,47 +311,58 @@
             #player-bar {
                 height: auto;
                 min-height: var(--player-height);
-                flex-direction: column;
+                display: grid;
+                grid-template-areas:
+                    "info"
+                    "transport"
+                    "seek"
+                    "vol";
+                grid-template-columns: 1fr;
                 padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
-                gap: 6px;
+                gap: 8px;
                 align-items: stretch;
                 max-width: 100%;
-                overflow: hidden;
+                overflow: visible;
             }
 
-            /* Row 1: cover + title, then transport on its own line */
             .player-row-1 {
+                grid-area: info;
                 display: flex;
-                flex-direction: column;
-                align-items: stretch;
-                gap: 8px;
+                flex-direction: row;
+                align-items: center;
+                gap: 10px;
                 width: 100%;
-                flex-shrink: 0;
+                min-width: 0;
+            }
+
+            .player-row-transport {
+                grid-area: transport;
+                width: 100%;
+                justify-content: center;
+                padding: 2px 0;
             }
 
             .player-info {
                 min-width: 0;
                 max-width: none;
-                flex: none;
-                width: 100%;
+                flex: 1;
             }
 
             .player-controls {
-                gap: 10px;
-                flex-shrink: 0;
-                width: 100%;
+                gap: 12px;
+                flex-wrap: nowrap;
                 justify-content: center;
+                width: 100%;
             }
-            .btn-skip { font-size: 0.76rem; min-width: 2.6rem; padding: 7px 10px; }
-            .play-btn { font-size: 1.6rem; }
+            .btn-skip { font-size: 0.8rem; min-width: 2.8rem; padding: 8px 10px; }
+            .play-btn { font-size: 1.7rem; }
 
-            /* Row 2: seek bar full width */
             .player-row-2 {
+                grid-area: seek;
                 display: flex;
                 flex-direction: column;
                 gap: 2px;
                 width: 100%;
-                flex: none;
             }
 
             .player-progress-container {
@@ -353,14 +371,13 @@
                 margin: 0;
             }
 
-            /* Row 3: volume + speed side by side */
             .player-row-3 {
+                grid-area: vol;
                 display: flex;
                 align-items: center;
                 justify-content: space-between;
                 width: 100%;
                 gap: 10px;
-                flex-shrink: 0;
             }
 
             .player-volume-container { width: auto; flex: 1; }
@@ -604,7 +621,7 @@
 <div id="player-bar">
     <audio id="audio-player" crossorigin="anonymous" playsinline webkit-playsinline preload="metadata" x-webkit-airplay="allow" style="display:none;"></audio>
 
-    <!-- Row 1: track info + controls (desktop: inline, mobile: first row) -->
+    <!-- Row 1: track info -->
     <div class="player-row-1">
         <div class="player-info">
             <img id="player-cover-thumb" class="player-cover-thumb" src="" alt="">
@@ -613,7 +630,10 @@
                 <div class="player-book-title" id="player-book-title"></div>
             </div>
         </div>
+    </div>
 
+    <!-- Row 2: transport (−10 / play / +30) — own row so mobile never clips -->
+    <div class="player-row-transport">
         <div class="player-controls">
             <button id="btn-prev-track" class="btn-icon" type="button" title="Previous chapter or track">←</button>
             <button id="btn-seek-back" class="btn-skip" type="button" title="Back 10 seconds">−10</button>
@@ -623,7 +643,7 @@
         </div>
     </div>
 
-    <!-- Row 2: seek bar -->
+    <!-- Row 3: seek bar -->
     <div class="player-row-2">
         <div class="player-progress-container">
             <div class="player-time-row">
@@ -975,10 +995,22 @@ const app = {
         // Unified Resume Play Button Logic
         document.querySelectorAll('.btn-resume-play').forEach(btn => {
             btn.onclick = () => {
+                if (state.resumeData && state.tracksList && state.resumeData.track_id) {
+                    const idx = state.tracksList.findIndex(t => t.id === state.resumeData.track_id);
+                    if (idx >= 0) {
+                        app.playTrack(state.tracksList[idx], idx, state.resumeData.position_seconds, true);
+                        return;
+                    }
+                }
                 const audio = document.getElementById('audio-player');
                 if (state.resumeData && state.resumeData.track_id === state.currentTrackId) {
-                    audio.currentTime = state.resumeData.position_seconds;
-                    if (window.__fankMediaPlay) window.__fankMediaPlay();
+                    if (window.__fankSetPlaybackPosition) {
+                        window.__fankSetPlaybackPosition(state.resumeData.position_seconds, audio.duration, true);
+                    } else {
+                        audio.currentTime = state.resumeData.position_seconds;
+                    }
+                    if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(state.resumeData.position_seconds);
+                    else if (window.__fankMediaPlay) window.__fankMediaPlay();
                     else {
                       audio.play().catch(e => console.error("Play failed", e));
                       state.playing = true;
@@ -1054,6 +1086,9 @@ const app = {
             if (blobUrl) streamSrc = blobUrl;
         }
         audio.src = streamSrc;
+        if (window.__fankSetPlaybackPosition) {
+            window.__fankSetPlaybackPosition(0, 0, false);
+        }
 
         await new Promise(r => {
             if (audio.readyState >= 1) { r(); return; }
@@ -1075,18 +1110,27 @@ const app = {
             }
         }
         if (seekTo > 0) audio.currentTime = seekTo;
+        if (window.__fankSetPlaybackPosition) {
+            window.__fankSetPlaybackPosition(seekTo, audio.duration, false);
+        }
 
         const shouldAutoPlay = autoPlay !== undefined
             ? autoPlay
             : (startPosition !== null && startPosition > 0);
 
         if (shouldAutoPlay) {
-            if (window.__fankMediaPlay) window.__fankMediaPlay();
+            if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekTo);
+            else if (window.__fankMediaPlay) window.__fankMediaPlay();
             else {
               audio.play().catch(e => console.error('Play failed', e));
               state.playing = true;
               document.getElementById('btn-play-pause').innerText = '⏸';
             }
+        } else if (seekTo > 0) {
+            const progressTime = document.getElementById('progress-text');
+            const seekSlider = document.getElementById('seek-slider');
+            if (progressTime) progressTime.innerText = formatSeconds(seekTo);
+            if (seekSlider && audio.duration) seekSlider.value = (seekTo / audio.duration) * 100;
         }
 
         if(document.getElementById('player-bar')) {
@@ -2336,6 +2380,22 @@ window.addEventListener('pagehide', flushListeningState);
     }
   }
 
+  function setPlaybackPosition(position, duration, playing) {
+    var a = audioEl();
+    var pos = isFinite(position) ? Math.max(0, position) : 0;
+    var dur = isFinite(duration) ? duration : (a && isFinite(a.duration) ? a.duration : 0);
+    playbackClock.position = pos;
+    playbackClock.updatedAt = Date.now();
+    playbackClock.duration = dur;
+    playbackClock.rate = (a && a.playbackRate) || 1;
+    playbackClock.playing = !!playing;
+    if (a && isFinite(pos) && pos > 0) {
+      applyAudioPosition(a, pos);
+    }
+    syncPositionStateAt(pos);
+    updatePlayerUiPosition(pos);
+  }
+
   function tickPlaybackClock() {
     var a = audioEl();
     if (!a || !isFinite(a.currentTime)) return;
@@ -2393,39 +2453,12 @@ window.addEventListener('pagehide', flushListeningState);
   }
 
   function applyAudioPosition(a, next) {
+    if (!a || !isFinite(next)) return;
     try {
-      if ('fastSeek' in a && typeof a.fastSeek === 'function') {
-        a.fastSeek(next);
-      } else {
-        a.currentTime = next;
-      }
+      a.currentTime = next;
     } catch (e) {
       logMediaDebug('seek currentTime failed', e);
-      try { a.currentTime = next; } catch (e2) { /* ignore */ }
     }
-  }
-
-  function resumeAfterRemoteSeek(a, next) {
-    playbackClock.position = next;
-    playbackClock.updatedAt = Date.now();
-    playbackClock.playing = true;
-    applyAudioPosition(a, next);
-    syncPositionStateAt(next);
-    updatePlayerUiPosition(next);
-    setMediaPlaying();
-    setPlayUi(true);
-    startSessionAnchor();
-    var p = a.play();
-    if (p && p.then) {
-      p.then(function () {
-        logMediaDebug('resumed after remote seek', next);
-        tickPlaybackClock();
-        syncPositionStateAt(next);
-      }).catch(function (e) {
-        logMediaDebug('resume after seek failed', e);
-      });
-    }
-    remoteSeekUntil = Date.now() + 800;
   }
 
   function seekToPosition(targetSeconds, source) {
@@ -2439,27 +2472,34 @@ window.addEventListener('pagehide', flushListeningState);
 
     var from = getPlaybackPosition();
     var next = Math.max(0, Math.min(duration, targetSeconds));
-    var wasPlaying = userWantsPlay || playbackClock.playing || !a.paused;
-    var fromLockScreen = source && source.indexOf('lockscreen') === 0;
-    logMediaDebug('seek', { source: source || 'app', from: from, to: next, wasPlaying: wasPlaying, hidden: document.hidden });
+    var keepPlaying = userWantsPlay;
+    logMediaDebug('seek', { source: source || 'app', from: from, to: next, keepPlaying: keepPlaying, hidden: document.hidden });
 
     playbackClock.position = next;
     playbackClock.updatedAt = Date.now();
     playbackClock.duration = duration;
     playbackClock.rate = a.playbackRate || 1;
+    playbackClock.playing = keepPlaying;
 
-    remoteSeekUntil = Date.now() + 800;
+    remoteSeekUntil = Date.now() + 600;
 
-    // iOS pauses on lock-screen seek; re-apply position and resume if we were playing.
-    if (fromLockScreen && wasPlaying) {
-      resumeAfterRemoteSeek(a, next);
-      return true;
-    }
-
-    playbackClock.playing = !a.paused;
     applyAudioPosition(a, next);
     syncPositionStateAt(next);
     updatePlayerUiPosition(next);
+
+    if (keepPlaying) {
+      setMediaPlaying();
+      setPlayUi(true);
+      var p = a.play();
+      if (p && p.then) {
+        p.then(function () {
+          tickPlaybackClock();
+          syncPositionStateAt(next);
+        }).catch(function (e) {
+          logMediaDebug('seek play() rejected', e);
+        });
+      }
+    }
     return true;
   }
 
@@ -2517,27 +2557,43 @@ window.addEventListener('pagehide', flushListeningState);
     }
   }
 
-  function mediaPlay() {
+  function mediaPlayAt(explicitPosition) {
     var a = audioEl();
     if (!a || !a.src) return;
     var hasMeta = a.readyState >= 1;
     if (typeof state !== 'undefined' && !state.isLoadedMetadata && !hasMeta) return;
+
     userWantsPlay = true;
     playbackClock.playing = true;
-    var pos = getPlaybackPosition();
-    if (isFinite(pos) && pos >= 0) {
+
+    var pos;
+    if (isFinite(explicitPosition) && explicitPosition > 0) {
+      pos = explicitPosition;
+    } else if (isFinite(a.currentTime) && a.currentTime > 0) {
+      pos = a.currentTime;
+    } else {
+      pos = getPlaybackPosition();
+    }
+
+    if (isFinite(pos) && pos > 0) {
       playbackClock.position = pos;
       playbackClock.updatedAt = Date.now();
+      if (isFinite(a.duration)) playbackClock.duration = a.duration;
       applyAudioPosition(a, pos);
     }
+
     claimIOSPlayback();
     wakeSessionAnchor();
     activateMediaSession(currentTrack());
     playWithIOSRecovery(a, pos);
   }
 
+  function mediaPlay() {
+    mediaPlayAt(null);
+  }
+
   function playWithIOSRecovery(a, savedTime) {
-    if (isFinite(savedTime) && savedTime >= 0) {
+    if (isFinite(savedTime) && savedTime > 0) {
       applyAudioPosition(a, savedTime);
       playbackClock.position = savedTime;
       playbackClock.updatedAt = Date.now();
@@ -2727,11 +2783,13 @@ window.addEventListener('pagehide', flushListeningState);
 
   window.__fankActivateMediaSession = activateMediaSession;
   window.__fankMediaPlay = mediaPlay;
+  window.__fankMediaPlayAt = mediaPlayAt;
   window.__fankMediaPause = mediaPause;
   window.__fankMediaDebugLog = logMediaDebug;
   window.__fankSyncMediaPosition = syncPositionState;
   window.__fankSeekBy = mediaSeekBy;
   window.__fankTickPlaybackClock = tickPlaybackClock;
+  window.__fankSetPlaybackPosition = setPlaybackPosition;
 
   function primeMediaSessionOnGesture() {
     if (sessionPrimed) return;
@@ -2781,12 +2839,10 @@ window.addEventListener('pagehide', flushListeningState);
         startMediaKeepalive();
       });
       a.addEventListener('pause', function () {
-        if (Date.now() < remoteSeekUntil) {
+        if (Date.now() < remoteSeekUntil && userWantsPlay) {
           logMediaDebug('ignoring seek-induced pause');
-          if (userWantsPlay) {
-            var pos = getPlaybackPosition();
-            resumeAfterRemoteSeek(a, pos);
-          }
+          playbackClock.playing = true;
+          setMediaPlaying();
           return;
         }
         tickPlaybackClock();
@@ -2794,7 +2850,6 @@ window.addEventListener('pagehide', flushListeningState);
         userWantsPlay = false;
         setMediaPaused();
         setPlayUi(false);
-        // Keep session anchor alive so lock-screen skip keeps working while paused.
         startSessionAnchor();
         if (!a.src) stopMediaKeepalive();
         else maintainPausedSession();
