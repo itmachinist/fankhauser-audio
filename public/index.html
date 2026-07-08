@@ -2360,6 +2360,11 @@ window.addEventListener('pagehide', flushListeningState);
   var lastPositionStatePos = -1;
   /** Frozen position while paused — authoritative until play/seek clears it. */
   var pinnedPosition = null;
+  var sessionAnchor = null;
+  var pauseHandlerActive = false;
+
+  var SILENT_MP3 =
+    'SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWGluZwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7//////////////////////////////////////////////////////////////////8AAAAATGF2YzU4LjEzAAAAAAAAAAAAAAAAJAAAAAAAAAAAAYYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/+xBkAA/wAABpAAAACAAADSAAAAEAAAGkAAAAIAAANIAAAARMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/+xBkLg/AAABpAAAACAAADSAAAAEAAAGkAAAAIAAANIAAAARVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
 
   if (typeof URLSearchParams !== 'undefined' && new URLSearchParams(window.location.search).get('mediaDebug') === '1') {
     try { localStorage.setItem('fankMediaDebug', '1'); } catch (e) { /* ignore */ }
@@ -2381,6 +2386,41 @@ window.addEventListener('pagehide', flushListeningState);
 
   function audioEl() { return document.getElementById('audio-player'); }
   function playBtn() { return document.getElementById('btn-play-pause'); }
+
+  function ensureSessionAnchor() {
+    if (sessionAnchor) return sessionAnchor;
+    sessionAnchor = document.createElement('audio');
+    sessionAnchor.src = 'data:audio/mp3;base64,' + SILENT_MP3;
+    sessionAnchor.volume = 0.01;
+    sessionAnchor.muted = true;
+    sessionAnchor.loop = true;
+    sessionAnchor.preload = 'auto';
+    sessionAnchor.setAttribute('playsinline', 'true');
+    sessionAnchor.setAttribute('webkit-playsinline', 'true');
+    sessionAnchor.setAttribute('aria-hidden', 'true');
+    sessionAnchor.style.display = 'none';
+    document.body.appendChild(sessionAnchor);
+    logMediaDebug('session anchor created');
+    return sessionAnchor;
+  }
+
+  function startSessionAnchor() {
+    if (!document.hidden) return;
+    var anchor = ensureSessionAnchor();
+    try {
+      if (anchor.paused) {
+        var p = anchor.play();
+        if (p && p.catch) p.catch(function (e) { logMediaDebug('anchor play rejected', e); });
+      }
+    } catch (e) {
+      logMediaDebug('anchor play error', e);
+    }
+  }
+
+  function stopSessionAnchor() {
+    if (!sessionAnchor) return;
+    try { sessionAnchor.pause(); } catch (e) { /* ignore */ }
+  }
 
   function effectiveDuration() {
     var a = audioEl();
@@ -2468,7 +2508,8 @@ window.addEventListener('pagehide', flushListeningState);
     playbackClock.rate = (a && a.playbackRate) || 1;
     playbackClock.playing = !!playing;
     if (pos <= 0) lastPositionStatePos = -1;
-    if (a && isFinite(pos) && pos > 0) enforceElementPosition(pos);
+    if (playing && a && isFinite(pos) && pos > 0) enforceElementPosition(pos);
+    else if (!playing && a && isFinite(pos) && pos > 0) applyAudioPosition(a, pos);
     syncPositionStateAt(pos, true);
     updatePlayerUiPosition(pos);
   }
@@ -2677,8 +2718,12 @@ window.addEventListener('pagehide', flushListeningState);
     if (effectiveDuration() > 0) playbackClock.duration = effectiveDuration();
 
     claimIOSPlayback();
+    stopSessionAnchor();
     activateMediaSession(currentTrack(), { skipStateSync: true });
     setMediaPlaying();
+    updateMediaMetadata(currentTrack());
+
+    remoteSeekUntil = Date.now() + 800;
     if (targetPos > 0) applyAudioPosition(a, targetPos);
     playWithIOSRecovery(a, targetPos);
   }
@@ -2749,24 +2794,29 @@ window.addEventListener('pagehide', flushListeningState);
   function onPlayFailed(e) {
     console.error('Play failed', e);
     logMediaDebug('play failed permanently', e);
+    userWantsPlay = false;
+    pinPausedPosition();
     setMediaPaused();
     setPlayUi(false);
     bindMediaSessionHandlers();
     updateMediaMetadata(currentTrack());
-    syncPositionState();
+    maintainPausedPosition();
     maintainPausedSession();
   }
 
   function mediaPause() {
     var a = audioEl();
     if (!a) return;
+    pauseHandlerActive = true;
     var pinned = pinPausedPosition();
+    stopSessionAnchor();
     a.pause();
     enforceElementPosition(pinned);
     setMediaPaused();
     setPlayUi(false);
     maintainPausedPosition();
     maintainPausedSession();
+    pauseHandlerActive = false;
     logMediaDebug('paused', { pinned: pinned, hidden: document.hidden });
   }
 
@@ -2855,7 +2905,9 @@ window.addEventListener('pagehide', flushListeningState);
       if (a.paused || pinnedPosition != null) {
         maintainPausedPosition();
         setMediaPaused();
-      } else if (!document.hidden) {
+        if (document.hidden) startSessionAnchor();
+      } else {
+        stopSessionAnchor();
         healPlaybackState();
         syncPositionState(false);
       }
@@ -2900,6 +2952,7 @@ window.addEventListener('pagehide', flushListeningState);
   function primeMediaSessionOnGesture() {
     if (sessionPrimed) return;
     sessionPrimed = true;
+    ensureSessionAnchor();
     bindMediaSessionHandlers();
     logMediaDebug('session primed on user gesture');
   }
@@ -2925,6 +2978,7 @@ window.addEventListener('pagehide', flushListeningState);
         clearPin();
         userWantsPlay = true;
         playbackClock.playing = true;
+        stopSessionAnchor();
         tickPlaybackClock();
         setMediaPlaying();
         setPlayUi(true);
@@ -2934,18 +2988,20 @@ window.addEventListener('pagehide', flushListeningState);
         clearPin();
         userWantsPlay = true;
         playbackClock.playing = true;
+        stopSessionAnchor();
         tickPlaybackClock();
         bindMediaSessionHandlers();
+        updateMediaMetadata(currentTrack());
         setMediaPlaying();
         setPlayUi(true);
         syncPositionState(true);
         startMediaKeepalive();
       });
       a.addEventListener('pause', function () {
-        if (Date.now() < remoteSeekUntil && userWantsPlay) {
-          logMediaDebug('ignoring seek-induced pause');
-          playbackClock.playing = true;
-          setMediaPlaying();
+        if (pauseHandlerActive) return;
+        if (typeof trackLoadInProgress !== 'undefined' && trackLoadInProgress) return;
+        if (userWantsPlay || Date.now() < remoteSeekUntil) {
+          logMediaDebug('ignoring spurious pause during play/seek');
           return;
         }
         pinPausedPosition();
