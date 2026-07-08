@@ -878,15 +878,28 @@ async function restoreListeningSession(data, autoPlay) {
     return true;
 }
 
-function kickPlaybackFromClick(track, index, position, extra) {
-    if (window.__fankBeginPlaybackFromGesture && track && !state.offlineMode) {
-        window.__fankBeginPlaybackFromGesture(Object.assign({
-            trackId: track.id,
-            track: track,
-            trackTitle: track.title,
-            position: position || 0
-        }, extra || {}));
+async function resolvePlaybackSrc(trackId) {
+    if (window.FankOffline) {
+        var cached = window.FankOffline.getCachedBlobUrl && window.FankOffline.getCachedBlobUrl(trackId);
+        if (cached) return cached;
+        var blob = await window.FankOffline.getTrackBlobUrl(trackId);
+        if (blob) return blob;
     }
+    if (typeof state !== 'undefined' && state.offlineMode) return null;
+    return '/api/stream/' + trackId;
+}
+
+function kickPlaybackFromClick(track, index, position, extra) {
+    if (!window.__fankBeginPlaybackFromGesture || !track) return;
+    var src = (extra && extra.src) || track._playbackSrc || null;
+    if (!src && typeof state !== 'undefined' && state.offlineMode) return;
+    window.__fankBeginPlaybackFromGesture(Object.assign({
+        trackId: track.id,
+        track: track,
+        trackTitle: track.title,
+        position: position || 0,
+        src: src || ('/api/stream/' + track.id)
+    }, extra || {}));
 }
 
 async function renderContinueListening() {
@@ -918,17 +931,19 @@ async function renderContinueListening() {
     if (trackEl) {
         trackEl.textContent = continueListeningData.trackTitle + ' — ' + formatSeconds(continueListeningData.positionSeconds);
     }
+    continueListeningData.playbackSrc = await resolvePlaybackSrc(continueListeningData.trackId);
     if (playBtn) {
         playBtn.textContent = continueListeningData.wasPlaying ? 'Resume' : 'Play';
         playBtn.onclick = function () {
             var d = continueListeningData;
-            if (window.__fankBeginPlaybackFromGesture && d && !state.offlineMode) {
+            if (window.__fankBeginPlaybackFromGesture && d) {
                 window.__fankBeginPlaybackFromGesture({
                     trackId: d.trackId,
                     position: d.positionSeconds,
                     trackTitle: d.trackTitle,
                     bookTitle: d.bookTitle,
-                    coverPath: d.coverPath
+                    coverPath: d.coverPath,
+                    src: d.playbackSrc || undefined
                 });
             }
             restoreListeningSession(d, true).catch(function (e) {
@@ -1179,12 +1194,18 @@ const app = {
         document.getElementById('player-title').innerText = track.title;
         document.getElementById('player-book-title').innerText = (state.currentBookId) ? await getBookTitle(state.currentBookId) : 'Unknown Book';
 
+        const skipSrcReset = continuingGesture && !audio.paused;
         let streamSrc = `/api/stream/${track.id}`;
         if (window.FankOffline) {
-            const blobUrl = await FankOffline.getTrackBlobUrl(track.id);
-            if (blobUrl) streamSrc = blobUrl;
+            const cached = FankOffline.getCachedBlobUrl && FankOffline.getCachedBlobUrl(track.id);
+            if (cached) streamSrc = cached;
+            else if (!skipSrcReset) {
+                const blobUrl = await FankOffline.getTrackBlobUrl(track.id);
+                if (blobUrl) streamSrc = blobUrl;
+            }
         }
-        if (!continuingGesture || audio.src !== streamSrc) {
+        track._playbackSrc = streamSrc;
+        if (!skipSrcReset) {
             audio.src = streamSrc;
             clearPin();
             if (window.__fankSetPlaybackPosition) {
@@ -2816,6 +2837,11 @@ window.addEventListener('pagehide', flushListeningState);
     if (!a) return;
     var src = opts.src;
     if (!src) {
+      if (window.FankOffline && window.FankOffline.getCachedBlobUrl) {
+        src = window.FankOffline.getCachedBlobUrl(opts.trackId);
+      }
+    }
+    if (!src) {
       if (typeof state !== 'undefined' && state.offlineMode) return;
       src = '/api/stream/' + opts.trackId;
     }
@@ -3430,6 +3456,8 @@ window.addEventListener('pagehide', flushListeningState);
       });
     });
     await markOfflineBadges();
+    await renderContinueListening();
+    setTimeout(function () { maybeRestorePlayerOnLoad(); }, 800);
   }
 
   async function updateBookOfflineControls(bookId) {
