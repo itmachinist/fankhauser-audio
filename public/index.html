@@ -1171,9 +1171,10 @@ const app = {
                 if (localPos > 0) seekTo = localPos;
             }
         }
-        if (seekTo > 0) audio.currentTime = seekTo;
-        if (window.__fankSetPlaybackPosition) {
+        if (seekTo > 0 && window.__fankSetPlaybackPosition) {
             window.__fankSetPlaybackPosition(seekTo, audio.duration, false);
+        } else if (seekTo > 0) {
+            audio.currentTime = seekTo;
         }
 
         const shouldAutoPlay = autoPlay !== undefined
@@ -1936,6 +1937,7 @@ function initPlayerUI() {
             clearInterval(progressInterval);
             progressInterval = null;
         }
+        if (typeof window.__fankShouldSkipProgressSave === 'function' && window.__fankShouldSkipProgressSave()) return;
         saveProgress();
     };
 
@@ -1954,7 +1956,12 @@ function initPlayerUI() {
     });
     seekSlider.addEventListener('change', () => {
         if (!audio.duration) return;
-        audio.currentTime = (seekSlider.value / 100) * audio.duration;
+        const next = (seekSlider.value / 100) * audio.duration;
+        if (typeof window.__fankSeekTo === 'function') {
+            window.__fankSeekTo(next);
+        } else {
+            audio.currentTime = next;
+        }
         isSeeking = false;
     });
 
@@ -2280,11 +2287,22 @@ window.addEventListener('pagehide', flushListeningState);
     function chapters() { return window.__fankChapters; }
 
     function currentIndex(a, chs) {
-      var ct = a.currentTime || 0, idx = 0;
+      var ct = (typeof window.__fankGetPlaybackPosition === 'function')
+        ? window.__fankGetPlaybackPosition() : (a.currentTime || 0);
+      var idx = 0;
       for (var i = 0; i < chs.length; i++) {
         if (chs[i].start <= ct + 0.25) idx = i; else break;
       }
       return idx;
+    }
+
+  function seekChapterTo(a, seconds) {
+      if (typeof window.__fankSeekTo === 'function') {
+        window.__fankSeekTo(seconds);
+        return;
+      }
+      a.currentTime = seconds;
+      resume(a);
     }
 
     function resume(a) {
@@ -2301,7 +2319,7 @@ window.addEventListener('pagehide', flushListeningState);
         var a = audio(), chs = chapters();
         if (chs && chs.length && a) {
           var idx = currentIndex(a, chs);
-          if (idx < chs.length - 1) { a.currentTime = chs[idx + 1].start; resume(a); }
+          if (idx < chs.length - 1) { seekChapterTo(a, chs[idx + 1].start); }
           else { try { app.nextTrack(); } catch (e) {} }   // past last chapter -> next file if any
         } else {
           try { app.nextTrack(); } catch (e) {}
@@ -2316,11 +2334,10 @@ window.addEventListener('pagehide', flushListeningState);
           var idx = currentIndex(a, chs);
           // more than 3s into the chapter (or already at the first) -> restart it; else previous chapter
           if (idx === 0 || (a.currentTime - chs[idx].start) > 3) {
-            a.currentTime = chs[idx].start;
+            seekChapterTo(a, chs[idx].start);
           } else {
-            a.currentTime = chs[idx - 1].start;
+            seekChapterTo(a, chs[idx - 1].start);
           }
-          resume(a);
         } else {
           try { app.prevTrack(); } catch (e) {}
         }
@@ -2340,7 +2357,7 @@ window.addEventListener('pagehide', flushListeningState);
  * - On pause: freeze position in pinnedPosition BEFORE pause(); re-apply to element after
  * - While paused: getPlaybackPosition() returns pinnedPosition only (no extrapolation)
  * - Never swap src to silent audio (that plays from 0 → lock screen shows 0 counting up)
- * - Never use a second <audio> (WebKit position fight, songbirdweb #7)
+ * - Session anchor: hidden+paused keepalive only (stopped while main audio plays)
  * - On play: seek element to pinned/clock position, then play(); reload on failure
  *
  * Debug: ?mediaDebug=1
@@ -2441,6 +2458,12 @@ window.addEventListener('pagehide', flushListeningState);
     } catch (e) {
       logMediaDebug('enforce currentTime failed', e);
     }
+  }
+
+  function shouldSkipProgressSave() {
+    return !!(userWantsPlay || pauseHandlerActive
+      || (typeof trackLoadInProgress !== 'undefined' && trackLoadInProgress)
+      || Date.now() < remoteSeekUntil);
   }
 
   function pinPausedPosition() {
@@ -2948,6 +2971,8 @@ window.addEventListener('pagehide', flushListeningState);
   window.__fankTickPlaybackClock = tickPlaybackClock;
   window.__fankSetPlaybackPosition = setPlaybackPosition;
   window.__fankGetPlaybackPosition = getPlaybackPosition;
+  window.__fankSeekTo = function (seconds) { seekToPosition(seconds, 'app-seek'); };
+  window.__fankShouldSkipProgressSave = shouldSkipProgressSave;
 
   function primeMediaSessionOnGesture() {
     if (sessionPrimed) return;
