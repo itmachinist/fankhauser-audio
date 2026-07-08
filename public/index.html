@@ -705,6 +705,37 @@ var SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 var PLAYER_RESTORE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 var playerRestoredThisLoad = false;
 var continueListeningData = null;
+var lastSavedProgressByTrack = {};
+var trackLoadInProgress = false;
+
+function getSavedPosition() {
+    if (typeof window.__fankGetPlaybackPosition === 'function') {
+        var clockPos = window.__fankGetPlaybackPosition();
+        if (isFinite(clockPos) && clockPos > 0) return Math.floor(clockPos);
+    }
+    var audio = document.getElementById('audio-player');
+    if (audio && isFinite(audio.currentTime) && audio.currentTime > 0) {
+        return Math.floor(audio.currentTime);
+    }
+    return 0;
+}
+
+function shouldPersistProgress(trackId, positionSeconds) {
+    if (!trackId || !positionSeconds || positionSeconds <= 0) return false;
+    if (trackLoadInProgress && positionSeconds < 60) return false;
+    var prev = lastSavedProgressByTrack[trackId] || 0;
+    // Reject spurious near-start saves right after we already saved further in.
+    if (prev >= 120 && positionSeconds < 60) return false;
+    if (prev > 0 && positionSeconds < prev - 45) return true; // user seeked back
+    if (prev > 0 && positionSeconds < prev && positionSeconds < 120) return false;
+    return true;
+}
+
+function rememberSavedProgress(trackId, positionSeconds) {
+    if (!trackId || !positionSeconds) return;
+    var prev = lastSavedProgressByTrack[trackId] || 0;
+    lastSavedProgressByTrack[trackId] = Math.max(prev, positionSeconds);
+}
 
 function loadListeningSessionRaw() {
     try {
@@ -724,13 +755,16 @@ function loadListeningSession() {
 
 function saveListeningSession(partial) {
     if (!state.currentUser || !state.currentTrackId) return;
-    var audio = document.getElementById('audio-player');
     var existing = loadListeningSessionRaw();
+    var pos = (partial && partial.positionSeconds > 0)
+        ? Math.floor(partial.positionSeconds)
+        : getSavedPosition();
+    if (!shouldPersistProgress(state.currentTrackId, pos)) return;
     var session = {
         username: state.currentUser.username,
         bookId: state.currentBookId,
         trackId: state.currentTrackId,
-        positionSeconds: audio ? Math.floor(audio.currentTime) : 0,
+        positionSeconds: pos,
         wasPlaying: state.playing,
         updatedAt: Date.now()
     };
@@ -743,6 +777,7 @@ function saveListeningSession(partial) {
         Object.keys(partial).forEach(function (k) { session[k] = partial[k]; });
     }
     if (session.positionSeconds <= 0) return;
+    rememberSavedProgress(session.trackId, session.positionSeconds);
     try { localStorage.setItem(LISTENING_SESSION_KEY, JSON.stringify(session)); } catch (e) {}
 }
 
@@ -782,12 +817,32 @@ async function getContinueListeningData() {
     var remote = await fetchRecentProgress();
     var localNorm = local ? normalizeContinueData(local, 'local') : null;
     var remoteNorm = remote ? normalizeContinueData(remote, 'remote') : null;
-    if (remoteNorm && localNorm) {
-        var picked = remoteNorm.updatedAt >= localNorm.updatedAt ? remoteNorm : localNorm;
+
+    if (remoteNorm && localNorm && String(remoteNorm.trackId) === String(localNorm.trackId)) {
+        var bestPos = Math.max(remoteNorm.positionSeconds, localNorm.positionSeconds);
+        var picked = remoteNorm.updatedAt >= localNorm.updatedAt
+            ? Object.assign({}, remoteNorm)
+            : Object.assign({}, localNorm);
+        picked.positionSeconds = bestPos;
         if (Math.abs(remoteNorm.updatedAt - localNorm.updatedAt) < 5 * 60 * 1000) {
             picked.wasPlaying = localNorm.wasPlaying;
         }
         return picked;
+    }
+
+    if (remoteNorm && remoteNorm.positionSeconds < 120) {
+        var trackProg = await apiFetch('/api/progress/' + remoteNorm.trackId, 'GET');
+        if (trackProg && trackProg.success && trackProg.position_seconds > remoteNorm.positionSeconds) {
+            remoteNorm.positionSeconds = trackProg.position_seconds;
+        }
+    }
+
+    if (remoteNorm && localNorm) {
+        var picked2 = remoteNorm.updatedAt >= localNorm.updatedAt ? remoteNorm : localNorm;
+        if (Math.abs(remoteNorm.updatedAt - localNorm.updatedAt) < 5 * 60 * 1000) {
+            picked2.wasPlaying = localNorm.wasPlaying;
+        }
+        return picked2;
     }
     return remoteNorm || localNorm;
 }
@@ -865,6 +920,9 @@ async function renderContinueListening() {
     }
 
     card.classList.remove('hidden');
+    if (continueListeningData && continueListeningData.trackId) {
+        rememberSavedProgress(continueListeningData.trackId, continueListeningData.positionSeconds);
+    }
 }
 
 async function maybeRestorePlayerOnLoad() {
@@ -878,9 +936,9 @@ async function maybeRestorePlayerOnLoad() {
 
 function flushListeningState() {
     saveListeningSession();
-    var audio = document.getElementById('audio-player');
-    if (!state.currentTrackId || !audio || audio.currentTime <= 0) return;
-    var pos = Math.floor(audio.currentTime);
+    var pos = getSavedPosition();
+    if (!state.currentTrackId || pos <= 0) return;
+    if (!shouldPersistProgress(state.currentTrackId, pos)) return;
     if (window.FankOffline) {
         FankOffline.saveProgress(state.currentTrackId, pos);
     }
@@ -888,6 +946,7 @@ function flushListeningState() {
         navigator.sendBeacon('/api/progress/' + state.currentTrackId,
             new Blob([JSON.stringify({ position_seconds: pos })], { type: 'application/json' }));
     }
+    rememberSavedProgress(state.currentTrackId, pos);
 }
 
 // --- DOM ELEMENTS ---
@@ -1065,6 +1124,8 @@ const app = {
     },
 
     playTrack: async (track, index, startPosition = null, autoPlay = undefined) => {
+        trackLoadInProgress = true;
+        try {
         if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
         state.currentTrackId = track.id;
         state.tracksList = track.track_list || state.tracksList || []; 
@@ -1147,8 +1208,13 @@ const app = {
             bookTitle: bookTitle,
             trackTitle: track.title,
             coverPath: coverPath,
-            wasPlaying: state.playing
+            wasPlaying: state.playing,
+            positionSeconds: seekTo > 0 ? seekTo : getSavedPosition()
         });
+        if (seekTo > 0) rememberSavedProgress(track.id, seekTo);
+        } finally {
+            trackLoadInProgress = false;
+        }
     },
 
     togglePlay: () => {
@@ -1897,18 +1963,19 @@ function initPlayerUI() {
     };
 
     function saveProgress() {
-        if (state.currentTrackId && audio.currentTime > 0) {
-            const pos = Math.floor(audio.currentTime);
-            if (window.FankOffline) {
-                FankOffline.saveProgress(state.currentTrackId, pos);
-            }
-            if (navigator.onLine) {
-                apiFetch(`/api/progress/${state.currentTrackId}`, 'POST', { position_seconds: pos })
-                    .then(r => { if (!r || !r.success) console.warn('Progress save failed:', r); })
-                    .catch(e => console.error('Progress save error:', e));
-            }
-            saveListeningSession({ positionSeconds: pos, wasPlaying: state.playing });
+        if (!state.currentTrackId) return;
+        const pos = getSavedPosition();
+        if (!shouldPersistProgress(state.currentTrackId, pos)) return;
+        if (window.FankOffline) {
+            FankOffline.saveProgress(state.currentTrackId, pos);
         }
+        if (navigator.onLine) {
+            apiFetch(`/api/progress/${state.currentTrackId}`, 'POST', { position_seconds: pos })
+                .then(r => { if (!r || !r.success) console.warn('Progress save failed:', r); })
+                .catch(e => console.error('Progress save error:', e));
+        }
+        rememberSavedProgress(state.currentTrackId, pos);
+        saveListeningSession({ positionSeconds: pos, wasPlaying: state.playing });
     }
 
     function updateProgressBar() {
@@ -2790,6 +2857,7 @@ window.addEventListener('pagehide', flushListeningState);
   window.__fankSeekBy = mediaSeekBy;
   window.__fankTickPlaybackClock = tickPlaybackClock;
   window.__fankSetPlaybackPosition = setPlaybackPosition;
+  window.__fankGetPlaybackPosition = getPlaybackPosition;
 
   function primeMediaSessionOnGesture() {
     if (sessionPrimed) return;
