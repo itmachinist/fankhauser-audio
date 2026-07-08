@@ -2468,7 +2468,6 @@ window.addEventListener('pagehide', flushListeningState);
     playbackClock.rate = (a && a.playbackRate) || 1;
     playbackClock.playing = !!playing;
     if (pos <= 0) lastPositionStatePos = -1;
-    if (!playing && pos > 0) pinnedPosition = pos;
     if (a && isFinite(pos) && pos > 0) enforceElementPosition(pos);
     syncPositionStateAt(pos, true);
     updatePlayerUiPosition(pos);
@@ -2678,7 +2677,8 @@ window.addEventListener('pagehide', flushListeningState);
     if (effectiveDuration() > 0) playbackClock.duration = effectiveDuration();
 
     claimIOSPlayback();
-    activateMediaSession(currentTrack());
+    activateMediaSession(currentTrack(), { skipStateSync: true });
+    setMediaPlaying();
     if (targetPos > 0) applyAudioPosition(a, targetPos);
     playWithIOSRecovery(a, targetPos);
   }
@@ -2822,7 +2822,7 @@ window.addEventListener('pagehide', flushListeningState);
     });
   }
 
-  function activateMediaSession(track) {
+  function activateMediaSession(track, opts) {
     if (track) {
       lastTrack = track;
       updateMediaMetadata(track);
@@ -2831,7 +2831,10 @@ window.addEventListener('pagehide', flushListeningState);
     }
     claimIOSPlayback();
     bindMediaSessionHandlers();
-    syncPlaybackState();
+    if (!opts || !opts.skipStateSync) {
+      if (userWantsPlay) setMediaPlaying();
+      else syncPlaybackState();
+    }
   }
 
   function setKeepaliveInterval(ms) {
@@ -2919,9 +2922,8 @@ window.addEventListener('pagehide', flushListeningState);
       if (a.parentNode !== document.body) document.body.appendChild(a);
 
       a.addEventListener('play', function () {
-        if (pinnedPosition != null) return;
-        userWantsPlay = true;
         clearPin();
+        userWantsPlay = true;
         playbackClock.playing = true;
         tickPlaybackClock();
         setMediaPlaying();
@@ -2929,9 +2931,8 @@ window.addEventListener('pagehide', flushListeningState);
         startMediaKeepalive();
       });
       a.addEventListener('playing', function () {
-        if (pinnedPosition != null) return;
-        userWantsPlay = true;
         clearPin();
+        userWantsPlay = true;
         playbackClock.playing = true;
         tickPlaybackClock();
         bindMediaSessionHandlers();
@@ -2947,7 +2948,6 @@ window.addEventListener('pagehide', flushListeningState);
           setMediaPlaying();
           return;
         }
-        if (pinnedPosition != null) return;
         pinPausedPosition();
         setMediaPaused();
         setPlayUi(false);
@@ -3058,8 +3058,8 @@ window.addEventListener('pagehide', flushListeningState);
         activateMediaSession(track);
         var result = await origPlayTrack.apply(app, arguments);
         updateMediaMetadata(track);
-        syncPlaybackState();
-        syncPositionState();
+        if (!userWantsPlay) syncPlaybackState();
+        if (userWantsPlay) syncPositionState(true);
         return result;
       };
       app.__mediaWrapped = true;
@@ -3070,8 +3070,9 @@ window.addEventListener('pagehide', flushListeningState);
         if (typeof state !== 'undefined' && !state.isLoadedMetadata) return;
         var el = audioEl();
         if (!el) return;
+        primeMediaSessionOnGesture();
         if (el.paused) {
-          activateMediaSession(currentTrack());
+          activateMediaSession(currentTrack(), { skipStateSync: true });
           mediaPlay();
         } else {
           mediaPause();
