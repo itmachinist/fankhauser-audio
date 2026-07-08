@@ -2,7 +2,7 @@
  * Fankhauser Audio - service worker (app shell only).
  * Audio files are stored in IndexedDB by offline.js, not here.
  */
-var SHELL_CACHE = 'fankhauser-shell-v18';
+var SHELL_CACHE = 'fankhauser-shell-v19';
 var SHELL_URLS = [
   '/',
   '/index.html',
