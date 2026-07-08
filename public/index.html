@@ -176,6 +176,7 @@
         .btn-primary { background: var(--accent); color: white; padding: 10px 20px; border-radius: 4px; font-weight: 600; width: auto; display: inline-block;}
         .btn-danger { background: #ff4d4d; color: white; padding: 8px 12px; border-radius: 4px; font-size: 0.85rem;}
         .btn-icon { background: transparent; color: var(--text-muted); font-size: 1.2rem; line-height: 1;}
+        .btn-skip { background: transparent; color: var(--text-muted); font-size: 0.72rem; font-weight: 600; line-height: 1; min-width: 2.1rem; padding: 4px 2px; font-variant-numeric: tabular-nums; }
         .btn-small { padding: 6px 12px; border-radius: 4px; font-size: 0.85rem; }
 
         /* Player Bar */
@@ -326,7 +327,8 @@
                 flex: 1;
             }
 
-            .player-controls { gap: 12px; flex-shrink: 0; }
+            .player-controls { gap: 8px; flex-shrink: 0; }
+            .btn-skip { font-size: 0.68rem; min-width: 1.9rem; }
             .play-btn { font-size: 1.6rem; }
 
             /* Row 2: seek bar full width */
@@ -606,9 +608,11 @@
         </div>
 
         <div class="player-controls">
-            <button id="btn-prev-track" class="btn-icon">←</button>
-            <button id="btn-play-pause" class="play-btn">▶</button>
-            <button id="btn-next-track" class="btn-icon">→</button>
+            <button id="btn-prev-track" class="btn-icon" type="button" title="Previous chapter or track">←</button>
+            <button id="btn-seek-back" class="btn-skip" type="button" title="Back 10 seconds">−10</button>
+            <button id="btn-play-pause" class="play-btn" type="button">▶</button>
+            <button id="btn-seek-forward" class="btn-skip" type="button" title="Forward 30 seconds">+30</button>
+            <button id="btn-next-track" class="btn-icon" type="button" title="Next chapter or track">→</button>
         </div>
     </div>
 
@@ -1761,6 +1765,8 @@ function initPlayerUI() {
     document.getElementById('btn-play-pause').onclick = () => app.togglePlay();
     document.getElementById('btn-prev-track').onclick = () => app.prevTrack();
     document.getElementById('btn-next-track').onclick = () => app.nextTrack();
+    document.getElementById('btn-seek-back').onclick = () => seekBy(-10);
+    document.getElementById('btn-seek-forward').onclick = () => seekBy(30);
 
     audio.onseeked = () => { updateProgressBar(); }; 
 
@@ -1856,15 +1862,27 @@ function initPlayerUI() {
 }
 
 function formatSeconds(totalSeconds) {
-    if(!totalSeconds) return "0:00";
+    if (totalSeconds == null || isNaN(totalSeconds)) return "0:00";
     const secs = Math.floor(totalSeconds);
     const h = Math.floor(secs / 3600);
     const m = Math.floor((secs % 3600) / 60);
     const s = secs % 60;
-    let str = "";
-    if(h > 0) str += `${h}:`;
-    str += `${m}:${s.toString().padStart(2, '0')}`;
-    return str;
+    if (h > 0) {
+        return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+    }
+    return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function seekBy(deltaSeconds) {
+    const audio = document.getElementById('audio-player');
+    if (!audio || !audio.duration || isNaN(audio.duration)) return;
+    const next = Math.max(0, Math.min(audio.duration, audio.currentTime + deltaSeconds));
+    audio.currentTime = next;
+    const progressTime = document.getElementById('progress-text');
+    const seekSlider = document.getElementById('seek-slider');
+    if (progressTime) progressTime.innerText = formatSeconds(next);
+    if (seekSlider) seekSlider.value = (next / audio.duration) * 100;
+    if (typeof window.__fankSyncMediaPosition === 'function') window.__fankSyncMediaPosition();
 }
 
 // Global initialization hook
@@ -2467,8 +2485,24 @@ window.addEventListener('pagehide', flushListeningState);
       try { app.nextTrack(); } catch (e) {}
     });
 
-    ['seekbackward', 'seekforward', 'seekto'].forEach(function (action) {
-      setHandler(action, null);
+    setHandler('seekbackward', function (details) {
+      var skip = (details && details.seekOffset) ? details.seekOffset : 10;
+      logMediaDebug('MediaSession seekbackward', skip);
+      seekBy(-skip);
+    });
+
+    setHandler('seekforward', function (details) {
+      var skip = (details && details.seekOffset) ? details.seekOffset : 30;
+      logMediaDebug('MediaSession seekforward', skip);
+      seekBy(skip);
+    });
+
+    setHandler('seekto', function (details) {
+      var a = audioEl();
+      if (!a || !a.duration || !details || details.seekTime == null) return;
+      logMediaDebug('MediaSession seekto', details.seekTime);
+      a.currentTime = Math.max(0, Math.min(a.duration, details.seekTime));
+      syncPositionState();
     });
   }
 
@@ -2531,6 +2565,7 @@ window.addEventListener('pagehide', flushListeningState);
   window.__fankMediaPlay = mediaPlay;
   window.__fankMediaPause = mediaPause;
   window.__fankMediaDebugLog = logMediaDebug;
+  window.__fankSyncMediaPosition = syncPositionState;
 
   function primeMediaSessionOnGesture() {
     if (sessionPrimed) return;
