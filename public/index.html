@@ -2233,6 +2233,8 @@ window.addEventListener('pagehide', flushListeningState);
   var SEEK_FORWARD_SEC = 30;
   // iOS often freezes audio.currentTime while backgrounded; track position ourselves.
   var playbackClock = { position: 0, updatedAt: 0, duration: 0, rate: 1, playing: false };
+  var remoteSeekUntil = 0;
+  var userWantsPlay = false;
 
   // ~0.5s silent MP3 — WebKit needs a second audio element in DOM for remote
   // controls while the page is suspended (bugs.webkit.org/show_bug.cgi?id=261554).
@@ -2347,17 +2349,15 @@ window.addEventListener('pagehide', flushListeningState);
   function getPlaybackPosition() {
     var a = audioEl();
     if (!a) return 0;
-    if (!document.hidden && isFinite(a.currentTime)) {
-      return a.currentTime;
-    }
-    if (playbackClock.playing && playbackClock.updatedAt > 0 && isFinite(playbackClock.duration)) {
-      var elapsed = (Date.now() - playbackClock.updatedAt) / 1000;
-      return Math.min(
-        playbackClock.duration,
-        Math.max(0, playbackClock.position + elapsed * playbackClock.rate)
-      );
-    }
-    if (isFinite(playbackClock.position) && playbackClock.position > 0) {
+    // Always trust the clock once initialised — audio.currentTime lies on iOS.
+    if (playbackClock.updatedAt > 0 && isFinite(playbackClock.position)) {
+      if (playbackClock.playing && isFinite(playbackClock.duration)) {
+        var elapsed = (Date.now() - playbackClock.updatedAt) / 1000;
+        return Math.min(
+          playbackClock.duration,
+          Math.max(0, playbackClock.position + elapsed * playbackClock.rate)
+        );
+      }
       return playbackClock.position;
     }
     return isFinite(a.currentTime) ? a.currentTime : 0;
@@ -2392,6 +2392,42 @@ window.addEventListener('pagehide', flushListeningState);
     syncPositionStateAt(getPlaybackPosition());
   }
 
+  function applyAudioPosition(a, next) {
+    try {
+      if ('fastSeek' in a && typeof a.fastSeek === 'function') {
+        a.fastSeek(next);
+      } else {
+        a.currentTime = next;
+      }
+    } catch (e) {
+      logMediaDebug('seek currentTime failed', e);
+      try { a.currentTime = next; } catch (e2) { /* ignore */ }
+    }
+  }
+
+  function resumeAfterRemoteSeek(a, next) {
+    playbackClock.position = next;
+    playbackClock.updatedAt = Date.now();
+    playbackClock.playing = true;
+    applyAudioPosition(a, next);
+    syncPositionStateAt(next);
+    updatePlayerUiPosition(next);
+    setMediaPlaying();
+    setPlayUi(true);
+    startSessionAnchor();
+    var p = a.play();
+    if (p && p.then) {
+      p.then(function () {
+        logMediaDebug('resumed after remote seek', next);
+        tickPlaybackClock();
+        syncPositionStateAt(next);
+      }).catch(function (e) {
+        logMediaDebug('resume after seek failed', e);
+      });
+    }
+    remoteSeekUntil = Date.now() + 800;
+  }
+
   function seekToPosition(targetSeconds, source) {
     var a = audioEl();
     if (!a || !a.src) return false;
@@ -2403,25 +2439,25 @@ window.addEventListener('pagehide', flushListeningState);
 
     var from = getPlaybackPosition();
     var next = Math.max(0, Math.min(duration, targetSeconds));
-    logMediaDebug('seek', { source: source || 'app', from: from, to: next, hidden: document.hidden });
+    var wasPlaying = userWantsPlay || playbackClock.playing || !a.paused;
+    var fromLockScreen = source && source.indexOf('lockscreen') === 0;
+    logMediaDebug('seek', { source: source || 'app', from: from, to: next, wasPlaying: wasPlaying, hidden: document.hidden });
 
     playbackClock.position = next;
     playbackClock.updatedAt = Date.now();
     playbackClock.duration = duration;
     playbackClock.rate = a.playbackRate || 1;
-    playbackClock.playing = !a.paused;
 
-    try {
-      if ('fastSeek' in a && typeof a.fastSeek === 'function') {
-        a.fastSeek(next);
-      } else {
-        a.currentTime = next;
-      }
-    } catch (e) {
-      logMediaDebug('seek currentTime failed', e);
-      try { a.currentTime = next; } catch (e2) { /* ignore */ }
+    remoteSeekUntil = Date.now() + 800;
+
+    // iOS pauses on lock-screen seek; re-apply position and resume if we were playing.
+    if (fromLockScreen && wasPlaying) {
+      resumeAfterRemoteSeek(a, next);
+      return true;
     }
 
+    playbackClock.playing = !a.paused;
+    applyAudioPosition(a, next);
     syncPositionStateAt(next);
     updatePlayerUiPosition(next);
     return true;
@@ -2486,13 +2522,27 @@ window.addEventListener('pagehide', flushListeningState);
     if (!a || !a.src) return;
     var hasMeta = a.readyState >= 1;
     if (typeof state !== 'undefined' && !state.isLoadedMetadata && !hasMeta) return;
+    userWantsPlay = true;
+    playbackClock.playing = true;
+    var pos = getPlaybackPosition();
+    if (isFinite(pos) && pos >= 0) {
+      playbackClock.position = pos;
+      playbackClock.updatedAt = Date.now();
+      applyAudioPosition(a, pos);
+    }
     claimIOSPlayback();
     wakeSessionAnchor();
     activateMediaSession(currentTrack());
-    playWithIOSRecovery(a, a.currentTime || 0);
+    playWithIOSRecovery(a, pos);
   }
 
   function playWithIOSRecovery(a, savedTime) {
+    if (isFinite(savedTime) && savedTime >= 0) {
+      applyAudioPosition(a, savedTime);
+      playbackClock.position = savedTime;
+      playbackClock.updatedAt = Date.now();
+      playbackClock.playing = true;
+    }
     var p = a.play();
     if (p && p.then) {
       p.then(function () {
@@ -2557,6 +2607,9 @@ window.addEventListener('pagehide', flushListeningState);
   function mediaPause() {
     var a = audioEl();
     if (!a) return;
+    userWantsPlay = false;
+    playbackClock.playing = false;
+    tickPlaybackClock();
     a.pause();
     setMediaPaused();
     setPlayUi(false);
@@ -2691,7 +2744,7 @@ window.addEventListener('pagehide', flushListeningState);
   function refreshPausedBackgroundSession() {
     var a = audioEl();
     if (!a || !a.src) return;
-    ensureSessionAnchor();
+    startSessionAnchor();
     bindMediaSessionHandlers();
     updateMediaMetadata(currentTrack());
     syncPositionState();
@@ -2708,14 +2761,18 @@ window.addEventListener('pagehide', flushListeningState);
       if (a.parentNode !== document.body) document.body.appendChild(a);
 
       a.addEventListener('play', function () {
+        userWantsPlay = true;
         tickPlaybackClock();
+        playbackClock.playing = true;
         setMediaPlaying();
         setPlayUi(true);
         startSessionAnchor();
         startMediaKeepalive();
       });
       a.addEventListener('playing', function () {
+        userWantsPlay = true;
         tickPlaybackClock();
+        playbackClock.playing = true;
         bindMediaSessionHandlers();
         setMediaPlaying();
         setPlayUi(true);
@@ -2724,16 +2781,27 @@ window.addEventListener('pagehide', flushListeningState);
         startMediaKeepalive();
       });
       a.addEventListener('pause', function () {
+        if (Date.now() < remoteSeekUntil) {
+          logMediaDebug('ignoring seek-induced pause');
+          if (userWantsPlay) {
+            var pos = getPlaybackPosition();
+            resumeAfterRemoteSeek(a, pos);
+          }
+          return;
+        }
         tickPlaybackClock();
         playbackClock.playing = false;
-        stopSessionAnchor();
+        userWantsPlay = false;
         setMediaPaused();
         setPlayUi(false);
+        // Keep session anchor alive so lock-screen skip keeps working while paused.
+        startSessionAnchor();
         if (!a.src) stopMediaKeepalive();
         else maintainPausedSession();
       });
       a.addEventListener('ended', function () {
         playbackClock.playing = false;
+        userWantsPlay = false;
         stopSessionAnchor();
         setMediaPaused();
         stopMediaKeepalive();
