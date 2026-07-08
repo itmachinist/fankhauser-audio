@@ -2,7 +2,7 @@
  * Fankhauser Audio - service worker (app shell only).
  * Audio files are stored in IndexedDB by offline.js, not here.
  */
-var SHELL_CACHE = 'fankhauser-shell-v14';
+var SHELL_CACHE = 'fankhauser-shell-v15';
 var SHELL_URLS = [
   '/',
   '/index.html',
@@ -44,15 +44,15 @@ self.addEventListener('fetch', function (event) {
     return;
   }
 
-  // App shell + static assets: cache-first
+  // App shell: network-first so player/UI updates reach phones without hard refresh
   if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/offline.js' || url.pathname === '/manifest.json') {
     event.respondWith(
-      caches.match(event.request).then(function (cached) {
-        return cached || fetch(event.request).then(function (res) {
-          var copy = res.clone();
-          caches.open(SHELL_CACHE).then(function (cache) { cache.put(event.request, copy); });
-          return res;
-        });
+      fetch(event.request).then(function (res) {
+        var copy = res.clone();
+        caches.open(SHELL_CACHE).then(function (cache) { cache.put(event.request, copy); });
+        return res;
+      }).catch(function () {
+        return caches.match(event.request);
       })
     );
     return;
