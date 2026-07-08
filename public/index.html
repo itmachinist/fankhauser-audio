@@ -874,7 +874,19 @@ async function restoreListeningSession(data, autoPlay) {
 
     await app.playTrack(tracks[idx], idx, position, shouldPlay);
     applyPlayerCover(bookId);
+    if (!shouldPlay && window.__fankMaintainPausedSession) window.__fankMaintainPausedSession();
     return true;
+}
+
+function kickPlaybackFromClick(track, index, position, extra) {
+    if (window.__fankBeginPlaybackFromGesture && track && !state.offlineMode) {
+        window.__fankBeginPlaybackFromGesture(Object.assign({
+            trackId: track.id,
+            track: track,
+            trackTitle: track.title,
+            position: position || 0
+        }, extra || {}));
+    }
 }
 
 async function renderContinueListening() {
@@ -908,8 +920,20 @@ async function renderContinueListening() {
     }
     if (playBtn) {
         playBtn.textContent = continueListeningData.wasPlaying ? 'Resume' : 'Play';
-        playBtn.onclick = async function () {
-            await restoreListeningSession(continueListeningData, true);
+        playBtn.onclick = function () {
+            var d = continueListeningData;
+            if (window.__fankBeginPlaybackFromGesture && d && !state.offlineMode) {
+                window.__fankBeginPlaybackFromGesture({
+                    trackId: d.trackId,
+                    position: d.positionSeconds,
+                    trackTitle: d.trackTitle,
+                    bookTitle: d.bookTitle,
+                    coverPath: d.coverPath
+                });
+            }
+            restoreListeningSession(d, true).catch(function (e) {
+                console.error('Continue listening play failed', e);
+            });
         };
     }
     if (openBtn) {
@@ -1057,7 +1081,11 @@ const app = {
                 if (state.resumeData && state.tracksList && state.resumeData.track_id) {
                     const idx = state.tracksList.findIndex(t => t.id === state.resumeData.track_id);
                     if (idx >= 0) {
-                        app.playTrack(state.tracksList[idx], idx, state.resumeData.position_seconds, true);
+                        const track = state.tracksList[idx];
+                        kickPlaybackFromClick(track, idx, state.resumeData.position_seconds);
+                        app.playTrack(track, idx, state.resumeData.position_seconds, true).catch(function (e) {
+                            console.error('Resume play failed', e);
+                        });
                         return;
                     }
                 }
@@ -1126,17 +1154,27 @@ const app = {
     playTrack: async (track, index, startPosition = null, autoPlay = undefined) => {
         trackLoadInProgress = true;
         try {
-        if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
-        state.currentTrackId = track.id;
-        state.tracksList = track.track_list || state.tracksList || []; 
-        state.isLoadedMetadata = false;
-
         const audio = document.getElementById('audio-player');
+        const shouldAutoPlay = autoPlay !== undefined
+            ? autoPlay
+            : (startPosition !== null && startPosition > 0);
+        const continuingGesture = window.__fankIsGesturePlayActive
+            && window.__fankIsGesturePlayActive(track.id);
+
+        if (!continuingGesture) {
+            if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
+            state.currentTrackId = track.id;
+            state.tracksList = track.track_list || state.tracksList || [];
+            state.isLoadedMetadata = false;
+            document.getElementById('player-bar').classList.remove('visible');
+            document.getElementById('btn-play-pause').innerText = "▶";
+            state.playing = false;
+        } else {
+            state.currentTrackId = track.id;
+            state.tracksList = track.track_list || state.tracksList || [];
+        }
+
         const progressArea = document.querySelector('#player-bar #progress-text');
-        
-        document.getElementById('player-bar').classList.remove('visible');
-        document.getElementById('btn-play-pause').innerText = "▶";
-        state.playing = false;
 
         document.getElementById('player-title').innerText = track.title;
         document.getElementById('player-book-title').innerText = (state.currentBookId) ? await getBookTitle(state.currentBookId) : 'Unknown Book';
@@ -1146,23 +1184,25 @@ const app = {
             const blobUrl = await FankOffline.getTrackBlobUrl(track.id);
             if (blobUrl) streamSrc = blobUrl;
         }
-        audio.src = streamSrc;
-        clearPin();
-        if (window.__fankSetPlaybackPosition) {
-            window.__fankSetPlaybackPosition(0, 0, false);
+        if (!continuingGesture || audio.src !== streamSrc) {
+            audio.src = streamSrc;
+            clearPin();
+            if (window.__fankSetPlaybackPosition) {
+                window.__fankSetPlaybackPosition(0, 0, false);
+            }
         }
 
         await new Promise(r => {
             if (audio.readyState >= 1) { r(); return; }
             audio.addEventListener('loadedmetadata', r, { once: true });
         });
-        
+
         state.isLoadedMetadata = true;
-        
+
         let seekTo = 0;
         if (startPosition !== null && startPosition > 0) {
             seekTo = startPosition;
-        } else {
+        } else if (!continuingGesture) {
             const progRes = await apiFetch(`/api/progress/${track.id}`, 'GET');
             if (progRes && progRes.success && progRes.position_seconds > 0) {
                 seekTo = progRes.position_seconds;
@@ -1170,19 +1210,20 @@ const app = {
                 const localPos = await FankOffline.getProgress(track.id);
                 if (localPos > 0) seekTo = localPos;
             }
+        } else if (isFinite(startPosition) && startPosition > 0) {
+            seekTo = startPosition;
         }
+
         if (seekTo > 0 && window.__fankSetPlaybackPosition) {
-            window.__fankSetPlaybackPosition(seekTo, audio.duration, false);
+            window.__fankSetPlaybackPosition(seekTo, audio.duration, shouldAutoPlay);
         } else if (seekTo > 0) {
             audio.currentTime = seekTo;
         }
 
-        const shouldAutoPlay = autoPlay !== undefined
-            ? autoPlay
-            : (startPosition !== null && startPosition > 0);
-
         if (shouldAutoPlay) {
-            if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekTo);
+            if (continuingGesture && !audio.paused) {
+                if (seekTo > 0 && window.__fankSeekTo) window.__fankSeekTo(seekTo);
+            } else if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekTo);
             else if (window.__fankMediaPlay) window.__fankMediaPlay();
             else {
               audio.play().catch(e => console.error('Play failed', e));
@@ -1216,6 +1257,7 @@ const app = {
         if (seekTo > 0) rememberSavedProgress(track.id, seekTo);
         } finally {
             trackLoadInProgress = false;
+            if (window.__fankClearGesturePlay) window.__fankClearGesturePlay();
         }
     },
 
@@ -1455,7 +1497,13 @@ async function bookDetailRender(bookId) {
         const resumeBtn = resumeArea.querySelector('.btn-resume-play');
         resumeBtn.onclick = () => {
             const idx = state.tracksList.findIndex(t => t.id === prog.track_id);
-            app.playTrack(state.tracksList[idx], idx, prog.position_seconds);
+            const track = state.tracksList[idx];
+            kickPlaybackFromClick(track, idx, prog.position_seconds, {
+                bookTitle: document.getElementById('detail-title') ? document.getElementById('detail-title').innerText : ''
+            });
+            app.playTrack(track, idx, prog.position_seconds).catch(function (e) {
+                console.error('Resume play failed', e);
+            });
         };
     }
 
@@ -2380,6 +2428,8 @@ window.addEventListener('pagehide', flushListeningState);
   var pinnedPosition = null;
   var sessionAnchor = null;
   var pauseHandlerActive = false;
+  /** Track id started synchronously inside a user-gesture handler (iOS play unlock). */
+  var gesturePlayTrackId = null;
 
   var SILENT_MP3 =
     'SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWGluZwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7//////////////////////////////////////////////////////////////////8AAAAATGF2YzU4LjEzAAAAAAAAAAAAAAAAJAAAAAAAAAAAAYYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/+xBkAA/wAABpAAAACAAADSAAAAEAAAGkAAAAIAAANIAAAARMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/+xBkLg/AAABpAAAACAAADSAAAAEAAAGkAAAAIAAANIAAAARVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
@@ -2729,11 +2779,12 @@ window.addEventListener('pagehide', flushListeningState);
     pauseHandlerActive = false;
   }
 
-  function mediaPlayAt(explicitPosition) {
+  function mediaPlayAt(explicitPosition, opts) {
     var a = audioEl();
     if (!a || !a.src) return;
     var hasMeta = a.readyState >= 1;
-    if (typeof state !== 'undefined' && !state.isLoadedMetadata && !hasMeta) return;
+    var gestureKick = opts && opts.gestureKick;
+    if (!gestureKick && typeof state !== 'undefined' && !state.isLoadedMetadata && !hasMeta) return;
 
     var targetPos = isFinite(explicitPosition) && explicitPosition >= 0
       ? explicitPosition
@@ -2756,6 +2807,51 @@ window.addEventListener('pagehide', flushListeningState);
     remoteSeekUntil = Date.now() + 800;
     if (targetPos > 0) applyAudioPosition(a, targetPos);
     playWithIOSRecovery(a, targetPos);
+  }
+
+  function beginPlaybackFromGesture(opts) {
+    if (!opts || opts.trackId == null) return;
+    primeMediaSessionOnGesture();
+    var a = audioEl();
+    if (!a) return;
+    var src = opts.src;
+    if (!src) {
+      if (typeof state !== 'undefined' && state.offlineMode) return;
+      src = '/api/stream/' + opts.trackId;
+    }
+    claimIOSPlayback();
+    if (opts.track) lastTrack = opts.track;
+    else lastTrack = { id: opts.trackId, title: opts.trackTitle || 'Track' };
+    gesturePlayTrackId = opts.trackId;
+    a.src = src;
+    if (typeof state !== 'undefined') {
+      state.currentTrackId = opts.trackId;
+      state.playing = true;
+    }
+    if (opts.trackTitle) {
+      var titleEl = document.getElementById('player-title');
+      if (titleEl) titleEl.textContent = opts.trackTitle;
+    }
+    if (opts.bookTitle) {
+      var bookEl = document.getElementById('player-book-title');
+      if (bookEl) bookEl.textContent = opts.bookTitle;
+    }
+    var bar = document.getElementById('player-bar');
+    if (bar) bar.classList.add('visible');
+    activateMediaSession(lastTrack, { skipStateSync: true });
+    setMediaPlaying();
+    updateMediaMetadata(lastTrack);
+    var pos = isFinite(opts.position) && opts.position > 0 ? opts.position : 0;
+    logMediaDebug('gesture play kick', { trackId: opts.trackId, pos: pos });
+    mediaPlayAt(pos, { gestureKick: true });
+  }
+
+  function clearGesturePlay() {
+    gesturePlayTrackId = null;
+  }
+
+  function isGesturePlayActive(trackId) {
+    return gesturePlayTrackId != null && String(gesturePlayTrackId) === String(trackId);
   }
 
   function mediaPlay() {
@@ -2972,6 +3068,10 @@ window.addEventListener('pagehide', flushListeningState);
     startMediaKeepalive();
   }
 
+  window.__fankBeginPlaybackFromGesture = beginPlaybackFromGesture;
+  window.__fankClearGesturePlay = clearGesturePlay;
+  window.__fankIsGesturePlayActive = isGesturePlayActive;
+  window.__fankMaintainPausedSession = maintainPausedSession;
   window.__fankActivateMediaSession = activateMediaSession;
   window.__fankMediaPlay = mediaPlay;
   window.__fankMediaPlayAt = mediaPlayAt;
@@ -3149,8 +3249,12 @@ window.addEventListener('pagehide', flushListeningState);
         activateMediaSession(track);
         var result = await origPlayTrack.apply(app, arguments);
         updateMediaMetadata(track);
-        if (!userWantsPlay) syncPlaybackState();
+        if (!userWantsPlay) {
+          syncPlaybackState();
+          maintainPausedSession();
+        }
         if (userWantsPlay) syncPositionState(true);
+        clearGesturePlay();
         return result;
       };
       app.__mediaWrapped = true;
@@ -3384,7 +3488,10 @@ window.addEventListener('pagehide', flushListeningState);
       resumeArea.classList.remove('hidden');
       resumeArea.querySelector('.btn-resume-play').onclick = function () {
         var idx = state.tracksList.findIndex(function (t) { return t.id === bestTrack.id; });
-        app.playTrack(state.tracksList[idx], idx, bestPos);
+        kickPlaybackFromClick(bestTrack, idx, bestPos);
+        app.playTrack(state.tracksList[idx], idx, bestPos).catch(function (e) {
+          console.error('Offline resume play failed', e);
+        });
       };
     }
 
