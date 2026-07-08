@@ -176,7 +176,7 @@
         .btn-primary { background: var(--accent); color: white; padding: 10px 20px; border-radius: 4px; font-weight: 600; width: auto; display: inline-block;}
         .btn-danger { background: #ff4d4d; color: white; padding: 8px 12px; border-radius: 4px; font-size: 0.85rem;}
         .btn-icon { background: transparent; color: var(--text-muted); font-size: 1.2rem; line-height: 1;}
-        .btn-skip { background: transparent; color: var(--text-muted); font-size: 0.72rem; font-weight: 600; line-height: 1; min-width: 2.1rem; padding: 4px 2px; font-variant-numeric: tabular-nums; }
+        .btn-skip { background: rgba(255, 255, 255, 0.08); color: var(--accent); font-size: 0.78rem; font-weight: 700; line-height: 1; min-width: 2.5rem; padding: 6px 8px; border-radius: 6px; font-variant-numeric: tabular-nums; border: 1px solid rgba(255, 107, 129, 0.35); }
         .btn-small { padding: 6px 12px; border-radius: 4px; font-size: 0.85rem; }
 
         /* Player Bar */
@@ -239,7 +239,7 @@
         @media (max-width: 600px) {
             :root {
                 --sidebar-width: 0px;
-                --player-height: 160px;
+                --player-height: 188px;
             }
 
             body { flex-direction: column; overflow: hidden; overflow-x: hidden; }
@@ -312,11 +312,12 @@
                 overflow: hidden;
             }
 
-            /* Row 1: cover + title + controls */
+            /* Row 1: cover + title, then transport on its own line */
             .player-row-1 {
                 display: flex;
-                align-items: center;
-                gap: 10px;
+                flex-direction: column;
+                align-items: stretch;
+                gap: 8px;
                 width: 100%;
                 flex-shrink: 0;
             }
@@ -324,11 +325,17 @@
             .player-info {
                 min-width: 0;
                 max-width: none;
-                flex: 1;
+                flex: none;
+                width: 100%;
             }
 
-            .player-controls { gap: 8px; flex-shrink: 0; }
-            .btn-skip { font-size: 0.68rem; min-width: 1.9rem; }
+            .player-controls {
+                gap: 10px;
+                flex-shrink: 0;
+                width: 100%;
+                justify-content: center;
+            }
+            .btn-skip { font-size: 0.76rem; min-width: 2.6rem; padding: 7px 10px; }
             .play-btn { font-size: 1.6rem; }
 
             /* Row 2: seek bar full width */
@@ -2478,12 +2485,11 @@ window.addEventListener('pagehide', flushListeningState);
     // Some headsets / CarPlay send stop instead of pause.
     setHandler('stop', function () { mediaPause(); });
 
-    setHandler('previoustrack', function () {
-      try { app.prevTrack(); } catch (e) {}
-    });
-    setHandler('nexttrack', function () {
-      try { app.nextTrack(); } catch (e) {}
-    });
+    // iOS lock screen / CarPlay cannot show seek AND prev/next track together —
+    // registering both often hides all extra buttons. User asked for −10/+30 on
+    // Now Playing; chapter/track skip stays in the in-app ← → buttons.
+    setHandler('previoustrack', null);
+    setHandler('nexttrack', null);
 
     setHandler('seekbackward', function (details) {
       var skip = (details && details.seekOffset) ? details.seekOffset : 10;
