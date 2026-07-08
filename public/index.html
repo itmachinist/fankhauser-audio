@@ -2346,6 +2346,8 @@ window.addEventListener('pagehide', flushListeningState);
   var playbackClock = { position: 0, updatedAt: 0, duration: 0, rate: 1, playing: false };
   var remoteSeekUntil = 0;
   var userWantsPlay = false;
+  var lastPositionStateAt = 0;
+  var lastPositionStatePos = -1;
 
   // ~0.5s silent MP3 — WebKit needs a second audio element in DOM for remote
   // controls while the page is suspended (bugs.webkit.org/show_bug.cgi?id=261554).
@@ -2456,21 +2458,28 @@ window.addEventListener('pagehide', flushListeningState);
     playbackClock.duration = dur;
     playbackClock.rate = (a && a.playbackRate) || 1;
     playbackClock.playing = !!playing;
+    if (pos <= 0) lastPositionStatePos = -1;
     if (a && isFinite(pos) && pos > 0) {
       applyAudioPosition(a, pos);
     }
-    syncPositionStateAt(pos);
+    syncPositionStateAt(pos, true);
     updatePlayerUiPosition(pos);
   }
 
   function tickPlaybackClock() {
     var a = audioEl();
     if (!a || !isFinite(a.currentTime)) return;
-    playbackClock.position = a.currentTime;
-    playbackClock.updatedAt = Date.now();
-    playbackClock.playing = !a.paused;
-    playbackClock.rate = a.playbackRate || 1;
     if (isFinite(a.duration)) playbackClock.duration = a.duration;
+    playbackClock.rate = a.playbackRate || 1;
+    playbackClock.playing = !a.paused;
+    // On lock screen / background, audio.currentTime often flashes to 0 — never trust it.
+    if (document.hidden) return;
+    var t = a.currentTime;
+    if (playbackClock.updatedAt > 0 && playbackClock.position > 60 && t < 5) return;
+    if (playbackClock.updatedAt > 0 && playbackClock.playing && t + 3 < playbackClock.position
+        && Date.now() >= remoteSeekUntil) return;
+    playbackClock.position = t;
+    playbackClock.updatedAt = Date.now();
   }
 
   function getPlaybackPosition() {
@@ -2501,22 +2510,32 @@ window.addEventListener('pagehide', flushListeningState);
     }
   }
 
-  function syncPositionStateAt(position) {
+  function syncPositionStateAt(position, force) {
     if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
     var a = audioEl();
     var duration = (a && isFinite(a.duration)) ? a.duration : playbackClock.duration;
     if (!isFinite(duration) || duration <= 0 || !isFinite(position)) return;
+    var pos = Math.min(Math.max(0, position), duration);
+    var now = Date.now();
+    if (!force) {
+      if (now - lastPositionStateAt < 1000) return;
+      if (lastPositionStatePos >= 0 && Math.abs(pos - lastPositionStatePos) < 1.5) return;
+      // iOS flickers if we publish a spurious jump back to the start.
+      if (pos < 5 && lastPositionStatePos > 60) return;
+    }
+    lastPositionStateAt = now;
+    lastPositionStatePos = pos;
     try {
       navigator.mediaSession.setPositionState({
         duration: duration,
         playbackRate: (a && a.playbackRate) || playbackClock.rate || 1,
-        position: Math.min(Math.max(0, position), duration)
+        position: pos
       });
     } catch (e) { /* ignore */ }
   }
 
-  function syncPositionState() {
-    syncPositionStateAt(getPlaybackPosition());
+  function syncPositionState(force) {
+    syncPositionStateAt(getPlaybackPosition(), !!force);
   }
 
   function applyAudioPosition(a, next) {
@@ -2551,7 +2570,7 @@ window.addEventListener('pagehide', flushListeningState);
     remoteSeekUntil = Date.now() + 600;
 
     applyAudioPosition(a, next);
-    syncPositionStateAt(next);
+    syncPositionStateAt(next, true);
     updatePlayerUiPosition(next);
 
     if (keepPlaying) {
@@ -2561,7 +2580,7 @@ window.addEventListener('pagehide', flushListeningState);
       if (p && p.then) {
         p.then(function () {
           tickPlaybackClock();
-          syncPositionStateAt(next);
+          syncPositionStateAt(next, true);
         }).catch(function (e) {
           logMediaDebug('seek play() rejected', e);
         });
@@ -2821,9 +2840,9 @@ window.addEventListener('pagehide', flushListeningState);
       if (!a || !a.src) return;
       claimIOSPlayback();
       if (!a.paused) startSessionAnchor();
-      updateMediaMetadata(currentTrack());
-      syncPositionState();
-      healPlaybackState();
+      // Metadata refresh here makes iOS Now Playing flicker — only sync position.
+      syncPositionState(false);
+      if (!document.hidden) healPlaybackState();
       logMediaDebug('keepalive', { hidden: document.hidden, paused: a.paused, pos: getPlaybackPosition(), state: navigator.mediaSession && navigator.mediaSession.playbackState });
     }, keepaliveMs);
   }
@@ -2940,16 +2959,21 @@ window.addEventListener('pagehide', flushListeningState);
       });
 
       a.addEventListener('timeupdate', function () {
-        syncPositionState();
-        var now = Date.now();
-        if (now - lastStateHeal > 2000) {
-          lastStateHeal = now;
-          healPlaybackState();
+        if (!document.hidden) {
+          var now = Date.now();
+          if (now - lastStateHeal > 2000) {
+            lastStateHeal = now;
+            healPlaybackState();
+          }
+        }
+        if (!document.hidden || playbackClock.playing) {
+          syncPositionState(false);
         }
       });
       a.addEventListener('loadedmetadata', function () {
         tickPlaybackClock();
-        syncPositionState();
+        lastPositionStatePos = -1;
+        syncPositionState(true);
       });
     }
 
