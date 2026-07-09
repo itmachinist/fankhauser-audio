@@ -892,12 +892,15 @@ async function resolvePlaybackSrc(trackId) {
 function kickPlaybackFromClick(track, index, position, extra) {
     if (!window.__fankBeginPlaybackFromGesture || !track) return;
     var src = (extra && extra.src) || track._playbackSrc || null;
+    if (!src && window.FankOffline && window.FankOffline.getCachedBlobUrl) {
+        src = window.FankOffline.getCachedBlobUrl(track.id);
+    }
     if (!src && typeof state !== 'undefined' && state.offlineMode) return;
     window.__fankBeginPlaybackFromGesture(Object.assign({
         trackId: track.id,
         track: track,
         trackTitle: track.title,
-        position: position || 0,
+        position: 0,
         src: src || ('/api/stream/' + track.id)
     }, extra || {}));
 }
@@ -939,7 +942,7 @@ async function renderContinueListening() {
             if (window.__fankBeginPlaybackFromGesture && d) {
                 window.__fankBeginPlaybackFromGesture({
                     trackId: d.trackId,
-                    position: d.positionSeconds,
+                    position: 0,
                     trackTitle: d.trackTitle,
                     bookTitle: d.bookTitle,
                     coverPath: d.coverPath,
@@ -1175,6 +1178,7 @@ const app = {
             : (startPosition !== null && startPosition > 0);
         const continuingGesture = window.__fankIsGesturePlayActive
             && window.__fankIsGesturePlayActive(track.id);
+        const skipSrcReset = continuingGesture;
 
         if (!continuingGesture) {
             if (window.__fankActivateMediaSession) window.__fankActivateMediaSession(track);
@@ -1194,7 +1198,6 @@ const app = {
         document.getElementById('player-title').innerText = track.title;
         document.getElementById('player-book-title').innerText = (state.currentBookId) ? await getBookTitle(state.currentBookId) : 'Unknown Book';
 
-        const skipSrcReset = continuingGesture && !audio.paused;
         let streamSrc = `/api/stream/${track.id}`;
         if (window.FankOffline) {
             const cached = FankOffline.getCachedBlobUrl && FankOffline.getCachedBlobUrl(track.id);
@@ -1202,6 +1205,9 @@ const app = {
             else if (!skipSrcReset) {
                 const blobUrl = await FankOffline.getTrackBlobUrl(track.id);
                 if (blobUrl) streamSrc = blobUrl;
+            } else {
+                var existing = audio.currentSrc || audio.src;
+                if (existing) streamSrc = existing;
             }
         }
         track._playbackSrc = streamSrc;
@@ -1242,14 +1248,18 @@ const app = {
         }
 
         if (shouldAutoPlay) {
-            if (continuingGesture && !audio.paused) {
-                if (seekTo > 0 && window.__fankSeekTo) window.__fankSeekTo(seekTo);
-            } else if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekTo);
-            else if (window.__fankMediaPlay) window.__fankMediaPlay();
-            else {
-              audio.play().catch(e => console.error('Play failed', e));
-              state.playing = true;
-              document.getElementById('btn-play-pause').innerText = '⏸';
+            if (continuingGesture && !audio.paused && seekTo > 0 && window.__fankSeekTo) {
+                window.__fankSeekTo(seekTo);
+            } else if (!continuingGesture || audio.paused) {
+                if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekTo);
+                else if (window.__fankMediaPlay) window.__fankMediaPlay();
+                else {
+                  audio.play().catch(e => console.error('Play failed', e));
+                  state.playing = true;
+                  document.getElementById('btn-play-pause').innerText = '⏸';
+                }
+            } else if (seekTo > 0 && window.__fankSeekTo) {
+                window.__fankSeekTo(seekTo);
             }
         } else if (seekTo > 0) {
             const progressTime = document.getElementById('progress-text');
@@ -1514,13 +1524,17 @@ async function bookDetailRender(bookId) {
         resumeInfo.textContent = `${trackName} — ${formatSeconds(prog.position_seconds)}`;
         resumeArea.classList.remove('hidden');
 
+        var resumePlaybackSrc = await resolvePlaybackSrc(prog.track_id);
+        if (track && resumePlaybackSrc) track._playbackSrc = resumePlaybackSrc;
+
         // Wire resume button
         const resumeBtn = resumeArea.querySelector('.btn-resume-play');
         resumeBtn.onclick = () => {
             const idx = state.tracksList.findIndex(t => t.id === prog.track_id);
             const track = state.tracksList[idx];
             kickPlaybackFromClick(track, idx, prog.position_seconds, {
-                bookTitle: document.getElementById('detail-title') ? document.getElementById('detail-title').innerText : ''
+                bookTitle: document.getElementById('detail-title') ? document.getElementById('detail-title').innerText : '',
+                src: resumePlaybackSrc || undefined
             });
             app.playTrack(track, idx, prog.position_seconds).catch(function (e) {
                 console.error('Resume play failed', e);
@@ -2854,8 +2868,10 @@ window.addEventListener('pagehide', flushListeningState);
     updateMediaMetadata(currentTrack());
 
     remoteSeekUntil = Date.now() + 800;
-    if (targetPos > 0) applyAudioPosition(a, targetPos);
-    playWithIOSRecovery(a, targetPos);
+    if (targetPos > 0 && (!gestureKick || a.readyState >= 1)) {
+      applyAudioPosition(a, targetPos);
+    }
+    playWithIOSRecovery(a, targetPos, gestureKick && targetPos > 0 && a.readyState < 1 ? targetPos : null);
   }
 
   function beginPlaybackFromGesture(opts) {
@@ -2895,8 +2911,9 @@ window.addEventListener('pagehide', flushListeningState);
     activateMediaSession(lastTrack, { skipStateSync: true });
     setMediaPlaying();
     updateMediaMetadata(lastTrack);
-    var pos = isFinite(opts.position) && opts.position > 0 ? opts.position : 0;
-    logMediaDebug('gesture play kick', { trackId: opts.trackId, pos: pos });
+    var pos = 0;
+    if (a.readyState >= 1 && isFinite(opts.position) && opts.position > 0) pos = opts.position;
+    logMediaDebug('gesture play kick', { trackId: opts.trackId, pos: pos, src: src });
     mediaPlayAt(pos, { gestureKick: true });
   }
 
@@ -2912,7 +2929,7 @@ window.addEventListener('pagehide', flushListeningState);
     mediaPlayAt(null);
   }
 
-  function playWithIOSRecovery(a, savedTime) {
+  function playWithIOSRecovery(a, savedTime, deferredSeek) {
     if (isFinite(savedTime) && savedTime >= 0) {
       playbackClock.position = savedTime;
       playbackClock.updatedAt = Date.now();
@@ -2927,6 +2944,11 @@ window.addEventListener('pagehide', flushListeningState);
         setMediaPlaying();
         setPlayUi(true);
         tickPlaybackClock();
+        if (deferredSeek != null && deferredSeek > 0) {
+          applyAudioPosition(a, deferredSeek);
+          playbackClock.position = deferredSeek;
+          playbackClock.updatedAt = Date.now();
+        }
         syncPositionState(true);
         startMediaKeepalive();
       }).catch(function (e) {
