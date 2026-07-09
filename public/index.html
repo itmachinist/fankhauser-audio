@@ -2426,8 +2426,11 @@ window.addEventListener('pagehide', flushListeningState);
  * - On pause: freeze position in pinnedPosition BEFORE pause(); re-apply to element after
  * - While paused: getPlaybackPosition() returns pinnedPosition only (no extrapolation)
  * - Never swap src to silent audio (that plays from 0 → lock screen shows 0 counting up)
- * - Play button capture listener must NOT call syncPlaybackState before play()
- *   (v1.0.26 fixed togglePlay wrapper only; capture handler was still forcing paused)
+ * Background / CarPlay (WebKit): audio.currentTime is unreliable when the page is
+ * hidden — OS may show 0:00 counting up. We extrapolate from a snapshot taken at
+ * visibility hidden and re-assert setPositionState every ~1s. Lock-screen/CarPlay
+ * pause must call persistPlaybackProgress() (initPlayerUI skipped save while
+ * pauseHandlerActive was true).
  * - On play: seek element to pinned/clock position, then play(); reload on failure
  *
  * Debug: ?mediaDebug=1
@@ -2451,6 +2454,8 @@ window.addEventListener('pagehide', flushListeningState);
   var pauseHandlerActive = false;
   /** Track id started synchronously inside a user-gesture handler (iOS play unlock). */
   var gesturePlayTrackId = null;
+  var BACKGROUND_SYNC_MS = 1000;
+  var FOREGROUND_SYNC_MS = 30000;
 
   var SILENT_MP3 =
     'SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWGluZwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7//////////////////////////////////////////////////////////////////8AAAAATGF2YzU4LjEzAAAAAAAAAAAAAAAAJAAAAAAAAAAAAYYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/+xBkAA/wAABpAAAACAAADSAAAAEAAAGkAAAAIAAANIAAAARMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/+xBkLg/AAABpAAAACAAADSAAAAEAAAGkAAAAIAAANIAAAARVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
@@ -2518,8 +2523,38 @@ window.addEventListener('pagehide', flushListeningState);
     return 0;
   }
 
-  function clearPin() {
-    pinnedPosition = null;
+  function extrapolatedPlaybackPosition() {
+    if (pinnedPosition != null) return pinnedPosition;
+    if (playbackClock.updatedAt > 0 && isFinite(playbackClock.position)) {
+      if (playbackClock.playing && userWantsPlay && isFinite(playbackClock.duration)) {
+        var elapsed = (Date.now() - playbackClock.updatedAt) / 1000;
+        return Math.min(
+          playbackClock.duration,
+          Math.max(0, playbackClock.position + elapsed * playbackClock.rate)
+        );
+      }
+      return playbackClock.position;
+    }
+    return null;
+  }
+
+  /** Freeze authoritative position before iOS stops reporting audio.currentTime. */
+  function snapshotBackgroundPlayback() {
+    var a = audioEl();
+    if (!a || !a.src || a.paused || !userWantsPlay) return;
+    var pos = extrapolatedPlaybackPosition();
+    if (!isFinite(pos) || pos < 0) return;
+    playbackClock.position = pos;
+    playbackClock.updatedAt = Date.now();
+    playbackClock.playing = true;
+    playbackClock.rate = a.playbackRate || 1;
+    if (isFinite(a.duration) && a.duration > 0) playbackClock.duration = a.duration;
+    syncPositionStateAt(pos, true);
+    logMediaDebug('background snapshot', { pos: pos, dur: playbackClock.duration });
+  }
+
+  function persistPlaybackProgress() {
+    if (typeof flushListeningState === 'function') flushListeningState();
   }
 
   function enforceElementPosition(pos) {
@@ -2634,18 +2669,10 @@ window.addEventListener('pagehide', flushListeningState);
 
   function getPlaybackPosition() {
     if (pinnedPosition != null) return pinnedPosition;
+    var extrapolated = extrapolatedPlaybackPosition();
+    if (extrapolated != null) return extrapolated;
     var a = audioEl();
     if (!a) return 0;
-    if (playbackClock.updatedAt > 0 && isFinite(playbackClock.position)) {
-      if (playbackClock.playing && userWantsPlay && isFinite(playbackClock.duration)) {
-        var elapsed = (Date.now() - playbackClock.updatedAt) / 1000;
-        return Math.min(
-          playbackClock.duration,
-          Math.max(0, playbackClock.position + elapsed * playbackClock.rate)
-        );
-      }
-      return playbackClock.position;
-    }
     if (!document.hidden && isFinite(a.currentTime) && a.currentTime > 0) return a.currentTime;
     return 0;
   }
@@ -2667,8 +2694,9 @@ window.addEventListener('pagehide', flushListeningState);
     var pos = Math.min(Math.max(0, position), duration);
     var now = Date.now();
     if (!force) {
-      if (now - lastPositionStateAt < 1000) return;
+      if (now - lastPositionStateAt < (document.hidden ? 800 : 1000)) return;
       if (lastPositionStatePos >= 0 && Math.abs(pos - lastPositionStatePos) < 1.5) return;
+      // iOS may flash element currentTime to ~0 in background — never publish that.
       if (pos < 5 && lastPositionStatePos > 15) return;
     }
     lastPositionStateAt = now;
@@ -2973,6 +3001,7 @@ window.addEventListener('pagehide', flushListeningState);
     maintainPausedPosition();
     maintainPausedSession();
     pauseHandlerActive = false;
+    persistPlaybackProgress();
     logMediaDebug('paused', { pinned: pinned, hidden: document.hidden });
   }
 
@@ -3051,6 +3080,12 @@ window.addEventListener('pagehide', flushListeningState);
     }
   }
 
+  function backgroundKeepaliveMs() {
+    var a = audioEl();
+    if (!a || a.paused || pinnedPosition != null || !userWantsPlay) return 5000;
+    return BACKGROUND_SYNC_MS;
+  }
+
   function startMediaKeepalive() {
     if (keepaliveTimer) return;
     keepaliveTimer = setInterval(function () {
@@ -3065,7 +3100,8 @@ window.addEventListener('pagehide', flushListeningState);
       } else {
         stopSessionAnchor();
         healPlaybackState();
-        syncPositionState(false);
+        if (document.hidden) snapshotBackgroundPlayback();
+        syncPositionState(document.hidden);
       }
       logMediaDebug('keepalive', {
         hidden: document.hidden, paused: a.paused, pinned: pinnedPosition,
@@ -3121,6 +3157,7 @@ window.addEventListener('pagehide', flushListeningState);
   function refreshPausedBackgroundSession() {
     var a = audioEl();
     if (!a || !a.src) return;
+    if (!a.paused && pinnedPosition == null && userWantsPlay) return;
     bindMediaSessionHandlers();
     updateMediaMetadata(currentTrack());
     maintainPausedPosition();
@@ -3230,13 +3267,18 @@ window.addEventListener('pagehide', flushListeningState);
       var a = audioEl();
       if (!a || !a.src) return;
       logMediaDebug('page background', { paused: a.paused, pinned: pinnedPosition });
-      setKeepaliveInterval(5000);
-      if (pinnedPosition != null) maintainPausedPosition();
-      refreshPausedBackgroundSession();
+      if (!a.paused && userWantsPlay && pinnedPosition == null) {
+        snapshotBackgroundPlayback();
+        setKeepaliveInterval(backgroundKeepaliveMs());
+      } else {
+        setKeepaliveInterval(5000);
+        if (pinnedPosition != null) maintainPausedPosition();
+        refreshPausedBackgroundSession();
+      }
     }
 
     function onPageForeground() {
-      setKeepaliveInterval(30000);
+      setKeepaliveInterval(FOREGROUND_SYNC_MS);
       var a = audioEl();
       if (!a || !a.src) return;
       logMediaDebug('page foreground', { paused: a.paused, pinned: pinnedPosition });
@@ -3246,6 +3288,7 @@ window.addEventListener('pagehide', flushListeningState);
         return;
       }
       if (!a.paused) {
+        tickPlaybackClock();
         activateMediaSession(currentTrack());
         syncPositionState(true);
         startMediaKeepalive();
