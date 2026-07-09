@@ -847,6 +847,112 @@ async function getContinueListeningData() {
     return remoteNorm || localNorm;
 }
 
+async function prefetchContinueListeningBook(data) {
+    if (!data || !data.bookId) return null;
+    var tracks = [];
+    if (state.offlineMode && window.FankOffline) {
+        var offlineBook = await FankOffline.getBook(data.bookId);
+        if (!offlineBook) return null;
+        tracks = offlineBook.tracks || [];
+        seedBookMetaCache(data.bookId, offlineBook.title, data.coverPath || '');
+    } else {
+        var res = await apiFetch('/books/' + data.bookId, 'GET');
+        if (!res || !res.success || !res.book) return null;
+        tracks = res.book.tracks || [];
+        seedBookMetaCache(data.bookId, res.book.title, data.coverPath || res.book.cover_image_path || '');
+    }
+    var idx = tracks.findIndex(function (t) { return String(t.id) === String(data.trackId); });
+    if (idx < 0) return null;
+    data.prefetchedTracks = tracks;
+    data.prefetchedTrack = tracks[idx];
+    data.prefetchedIndex = idx;
+    return tracks[idx];
+}
+
+/** Continue Listening play — bypasses playTrack so gesture play is not reset by wrappers. */
+function playContinueListeningClick(d) {
+    if (!d || !d.playbackSrc || !d.prefetchedTrack) {
+        console.warn('Continue listening: not ready (missing audio source or book data)');
+        return;
+    }
+    var track = d.prefetchedTrack;
+    var idx = d.prefetchedIndex;
+
+    state.currentBookId = d.bookId;
+    state.tracksList = d.prefetchedTracks || [];
+    state.currentTrackId = track.id;
+
+    if (window.__fankBeginPlaybackFromGesture) {
+        window.__fankBeginPlaybackFromGesture({
+            trackId: track.id,
+            track: track,
+            position: 0,
+            trackTitle: d.trackTitle || track.title,
+            bookTitle: d.bookTitle,
+            src: d.playbackSrc
+        });
+    }
+
+    completeContinueListeningPlay(d, track, idx).catch(function (e) {
+        console.error('Continue listening play failed', e);
+    });
+}
+
+async function completeContinueListeningPlay(d, track, idx) {
+    var audio = document.getElementById('audio-player');
+    if (!audio) return;
+
+    await new Promise(function (r) {
+        if (audio.readyState >= 1) { r(); return; }
+        audio.addEventListener('loadedmetadata', r, { once: true });
+    });
+
+    state.isLoadedMetadata = true;
+    state.currentTrackId = track.id;
+    state.tracksList = d.prefetchedTracks || state.tracksList || [];
+
+    document.getElementById('player-title').innerText = track.title;
+    var bookTitle = d.bookTitle || (state.currentBookId ? await getBookTitle(state.currentBookId) : '');
+    document.getElementById('player-book-title').innerText = bookTitle;
+    if (document.getElementById('player-bar')) {
+        document.getElementById('player-bar').classList.add('visible');
+    }
+    document.getElementById('btn-play-pause').innerText = audio.paused ? '\u25B6' : '\u23F8';
+    state.playing = !audio.paused;
+
+    var seekPos = d.positionSeconds > 0 ? d.positionSeconds : 0;
+    if (seekPos > 0) {
+        if (window.__fankSeekTo) window.__fankSeekTo(seekPos);
+        else audio.currentTime = seekPos;
+    }
+
+    if (audio.paused) {
+        if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekPos);
+        else {
+            try { await audio.play(); } catch (e) { console.error('Continue play failed', e); }
+            state.playing = true;
+            document.getElementById('btn-play-pause').innerText = '\u23F8';
+        }
+    } else if (seekPos > 0 && window.__fankSyncMediaPosition) {
+        window.__fankSyncMediaPosition(true);
+    }
+
+    if (typeof updateActiveTrackRow === 'function') updateActiveTrackRow(idx || 0);
+    applyPlayerCover(d.bookId);
+    if (window.__fankActivateMediaSession) {
+        window.__fankActivateMediaSession(track, { skipStateSync: true });
+    }
+    saveListeningSession({
+        bookTitle: bookTitle,
+        trackTitle: track.title,
+        coverPath: d.coverPath || '',
+        wasPlaying: state.playing,
+        positionSeconds: seekPos
+    });
+    if (seekPos > 0) rememberSavedProgress(track.id, seekPos);
+    if (window.__fankClearGesturePlay) window.__fankClearGesturePlay();
+}
+
 async function restoreListeningSession(data, autoPlay) {
     if (!data) return false;
     var bookId = data.bookId;
@@ -935,27 +1041,11 @@ async function renderContinueListening() {
         trackEl.textContent = continueListeningData.trackTitle + ' — ' + formatSeconds(continueListeningData.positionSeconds);
     }
     continueListeningData.playbackSrc = await resolvePlaybackSrc(continueListeningData.trackId);
+    await prefetchContinueListeningBook(continueListeningData);
     if (playBtn) {
         playBtn.textContent = continueListeningData.wasPlaying ? 'Resume' : 'Play';
         playBtn.onclick = function () {
-            var d = continueListeningData;
-            if (!d.playbackSrc) {
-                console.warn('Continue listening: audio source not ready yet');
-                return;
-            }
-            if (window.__fankBeginPlaybackFromGesture && d) {
-                window.__fankBeginPlaybackFromGesture({
-                    trackId: d.trackId,
-                    position: 0,
-                    trackTitle: d.trackTitle,
-                    bookTitle: d.bookTitle,
-                    coverPath: d.coverPath,
-                    src: d.playbackSrc
-                });
-            }
-            restoreListeningSession(d, true).catch(function (e) {
-                console.error('Continue listening play failed', e);
-            });
+            playContinueListeningClick(continueListeningData);
         };
     }
     if (openBtn) {
@@ -2896,7 +2986,7 @@ window.addEventListener('pagehide', flushListeningState);
     claimIOSPlayback();
     if (opts.track) lastTrack = opts.track;
     else lastTrack = { id: opts.trackId, title: opts.trackTitle || 'Track' };
-    gesturePlayTrackId = opts.trackId;
+    gesturePlayTrackId = opts.track ? opts.track.id : opts.trackId;
     a.src = src;
     if (typeof state !== 'undefined') {
       state.currentTrackId = opts.trackId;
