@@ -1328,7 +1328,7 @@ const app = {
         track._playbackSrc = streamSrc;
         if (!skipSrcReset) {
             audio.src = streamSrc;
-            clearPin();
+            if (window.__fankClearPin) window.__fankClearPin();
             if (window.__fankSetPlaybackPosition) {
                 window.__fankSetPlaybackPosition(0, 0, false);
             }
@@ -2652,6 +2652,10 @@ window.addEventListener('pagehide', flushListeningState);
     return 0;
   }
 
+  function clearPin() {
+    pinnedPosition = null;
+  }
+
   function extrapolatedPlaybackPosition() {
     if (pinnedPosition != null) return pinnedPosition;
     if (playbackClock.updatedAt > 0 && isFinite(playbackClock.position)) {
@@ -3291,6 +3295,7 @@ window.addEventListener('pagehide', flushListeningState);
     startMediaKeepalive();
   }
 
+  window.__fankClearPin = clearPin;
   window.__fankBeginPlaybackFromGesture = beginPlaybackFromGesture;
   window.__fankClearGesturePlay = clearGesturePlay;
   window.__fankIsGesturePlayActive = isGesturePlayActive;
