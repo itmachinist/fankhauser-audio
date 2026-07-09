@@ -869,15 +869,30 @@ async function prefetchContinueListeningBook(data) {
     return tracks[idx];
 }
 
+function resolvePlaybackSrcSync(trackId, fallback) {
+    if (typeof navigator !== 'undefined' && navigator.onLine
+        && typeof state !== 'undefined' && !state.offlineMode) {
+        return '/api/stream/' + trackId;
+    }
+    if (window.FankOffline && window.FankOffline.getCachedBlobUrl) {
+        var cached = window.FankOffline.getCachedBlobUrl(trackId);
+        if (cached) return cached;
+    }
+    return fallback || '/api/stream/' + trackId;
+}
+
 /** Continue Listening play — bypasses playTrack so gesture play is not reset by wrappers. */
 function playContinueListeningClick(d) {
-    if (!d || !d.playbackSrc || !d.prefetchedTrack) {
-        console.warn('Continue listening: not ready (missing audio source or book data)');
+    if (!d || !d.prefetchedTrack) {
+        console.warn('Continue listening: not ready (missing book data)');
         return;
     }
     var track = d.prefetchedTrack;
     var idx = d.prefetchedIndex;
+    var seekPos = d.positionSeconds > 0 ? d.positionSeconds : 0;
+    var src = resolvePlaybackSrcSync(track.id, d.playbackSrc);
 
+    playerRestoredThisLoad = true;
     state.currentBookId = d.bookId;
     state.tracksList = d.prefetchedTracks || [];
     state.currentTrackId = track.id;
@@ -886,19 +901,19 @@ function playContinueListeningClick(d) {
         window.__fankBeginPlaybackFromGesture({
             trackId: track.id,
             track: track,
-            position: 0,
+            position: seekPos,
             trackTitle: d.trackTitle || track.title,
             bookTitle: d.bookTitle,
-            src: d.playbackSrc
+            src: src
         });
     }
 
-    completeContinueListeningPlay(d, track, idx).catch(function (e) {
+    completeContinueListeningPlay(d, track, idx, seekPos).catch(function (e) {
         console.error('Continue listening play failed', e);
     });
 }
 
-async function completeContinueListeningPlay(d, track, idx) {
+async function completeContinueListeningPlay(d, track, idx, seekPos) {
     var audio = document.getElementById('audio-player');
     if (!audio) return;
 
@@ -920,21 +935,24 @@ async function completeContinueListeningPlay(d, track, idx) {
     document.getElementById('btn-play-pause').innerText = audio.paused ? '\u25B6' : '\u23F8';
     state.playing = !audio.paused;
 
-    var seekPos = d.positionSeconds > 0 ? d.positionSeconds : 0;
-    if (seekPos > 0) {
-        if (window.__fankSeekTo) window.__fankSeekTo(seekPos);
-        else audio.currentTime = seekPos;
-    }
+    if (seekPos == null) seekPos = d.positionSeconds > 0 ? d.positionSeconds : 0;
 
+    // Play first, seek second — never __fankSeekTo while paused (that pins and kills iOS playback).
     if (audio.paused) {
-        if (window.__fankMediaPlayAt) window.__fankMediaPlayAt(seekPos);
-        else {
-            try { await audio.play(); } catch (e) { console.error('Continue play failed', e); }
+        if (window.__fankMediaPlayAt) {
+            window.__fankMediaPlayAt(seekPos, { gestureKick: true });
+        } else {
+            try {
+                if (seekPos > 0) audio.currentTime = seekPos;
+                await audio.play();
+            } catch (e) { console.error('Continue play failed', e); }
             state.playing = true;
             document.getElementById('btn-play-pause').innerText = '\u23F8';
         }
-    } else if (seekPos > 0 && window.__fankSyncMediaPosition) {
-        window.__fankSyncMediaPosition(true);
+    } else if (seekPos > 0 && Math.abs((audio.currentTime || 0) - seekPos) > 1) {
+        if (window.__fankSeekTo) window.__fankSeekTo(seekPos);
+        else audio.currentTime = seekPos;
+        if (window.__fankSyncMediaPosition) window.__fankSyncMediaPosition(true);
     }
 
     if (typeof updateActiveTrackRow === 'function') updateActiveTrackRow(idx || 0);
@@ -985,6 +1003,10 @@ async function restoreListeningSession(data, autoPlay) {
 }
 
 async function resolvePlaybackSrc(trackId) {
+    if (typeof navigator !== 'undefined' && navigator.onLine
+        && typeof state !== 'undefined' && !state.offlineMode) {
+        return '/api/stream/' + trackId;
+    }
     if (window.FankOffline) {
         var cached = window.FankOffline.getCachedBlobUrl && window.FankOffline.getCachedBlobUrl(trackId);
         if (cached) return cached;
@@ -998,9 +1020,7 @@ async function resolvePlaybackSrc(trackId) {
 function kickPlaybackFromClick(track, index, position, extra) {
     if (!window.__fankBeginPlaybackFromGesture || !track) return;
     var src = (extra && extra.src) || track._playbackSrc || null;
-    if (!src && window.FankOffline && window.FankOffline.getCachedBlobUrl) {
-        src = window.FankOffline.getCachedBlobUrl(track.id);
-    }
+    if (!src) src = resolvePlaybackSrcSync(track.id, null);
     if (!src && typeof state !== 'undefined' && state.offlineMode) return;
     window.__fankBeginPlaybackFromGesture(Object.assign({
         trackId: track.id,
@@ -1293,7 +1313,8 @@ const app = {
         document.getElementById('player-book-title').innerText = (state.currentBookId) ? await getBookTitle(state.currentBookId) : 'Unknown Book';
 
         let streamSrc = `/api/stream/${track.id}`;
-        if (window.FankOffline) {
+        var preferBlob = state.offlineMode || !navigator.onLine;
+        if (window.FankOffline && preferBlob) {
             const cached = FankOffline.getCachedBlobUrl && FankOffline.getCachedBlobUrl(track.id);
             if (cached) streamSrc = cached;
             else if (!skipSrcReset) {
@@ -2975,7 +2996,10 @@ window.addEventListener('pagehide', flushListeningState);
     if (!a) return;
     var src = opts.src;
     if (!src) {
-      if (window.FankOffline && window.FankOffline.getCachedBlobUrl) {
+      if (typeof state !== 'undefined' && typeof navigator !== 'undefined'
+          && navigator.onLine && !state.offlineMode) {
+        src = '/api/stream/' + opts.trackId;
+      } else if (window.FankOffline && window.FankOffline.getCachedBlobUrl) {
         src = window.FankOffline.getCachedBlobUrl(opts.trackId);
       }
     }
@@ -2987,7 +3011,10 @@ window.addEventListener('pagehide', flushListeningState);
     if (opts.track) lastTrack = opts.track;
     else lastTrack = { id: opts.trackId, title: opts.trackTitle || 'Track' };
     gesturePlayTrackId = opts.track ? opts.track.id : opts.trackId;
-    a.src = src;
+    var currentSrc = a.currentSrc || a.src || '';
+    if (!currentSrc || currentSrc !== src) {
+      a.src = src;
+    }
     if (typeof state !== 'undefined') {
       state.currentTrackId = opts.trackId;
       state.playing = true;
@@ -3006,7 +3033,7 @@ window.addEventListener('pagehide', flushListeningState);
     setMediaPlaying();
     updateMediaMetadata(lastTrack);
     var pos = 0;
-    if (a.readyState >= 1 && isFinite(opts.position) && opts.position > 0) pos = opts.position;
+    if (isFinite(opts.position) && opts.position > 0) pos = opts.position;
     logMediaDebug('gesture play kick', { trackId: opts.trackId, pos: pos, src: src });
     mediaPlayAt(pos, { gestureKick: true });
   }
