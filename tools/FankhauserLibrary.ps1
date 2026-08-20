@@ -86,6 +86,7 @@ $script:ToolPath    = '/app/library-tool.js'
 $script:Books       = @()
 $script:RemoteBusy  = $false
 $script:ActiveTimer = $null
+$script:ActiveJob   = $null
 $script:ConfigPath  = Join-Path $env:APPDATA 'FankhauserAudio\library.json'
 
 # ---------- config persist ----------
@@ -233,7 +234,132 @@ function Sync-Config {
     if ($script:TbIncoming) { $script:IncomingDir = $script:TbIncoming.Text.Trim() }
 }
 
-# ---------- remote jobs (off the UI thread) ----------
+# ---------- remote jobs (ssh/scp as child processes; poll on the UI thread) ----------
+# BackgroundWorker cannot run PowerShell scriptblocks: those threads have no Runspace.
+
+function Stop-JobTimer {
+    if ($script:ActiveTimer) {
+        $script:ActiveTimer.Stop()
+        $script:ActiveTimer.Dispose()
+        $script:ActiveTimer = $null
+    }
+}
+
+function Start-JobTimer {
+    Stop-JobTimer
+    $t = New-Object System.Windows.Forms.Timer
+    $t.Interval = 400
+    $t.add_Tick({ Receive-ActiveJobTick })
+    $script:ActiveTimer = $t
+    $t.Start()
+}
+
+function Flush-JobStderr($job) {
+    if (-not $job) { return }
+    if ([string]::IsNullOrEmpty($job.StderrFile)) { return }
+    if (-not (Test-Path -LiteralPath $job.StderrFile)) { return }
+    $content = Get-Content -LiteralPath $job.StderrFile -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $content) { return }
+    if ($content.Length -le $job.StderrPos) { return }
+    $chunk = $content.Substring($job.StderrPos)
+    $job.StderrPos = $content.Length
+    foreach ($line in ($chunk -split "`n")) {
+        $t = $line.Trim()
+        if ($t) { Append-Log ("  server: " + $t) }
+    }
+}
+
+function Start-UploadProcess($job) {
+    $file = $job.Files[$job.Index]
+    $name = [System.IO.Path]::GetFileName($file)
+    Set-Status ("Uploading {0}/{1}: {2}" -f ($job.Index + 1), $job.Files.Count, $name)
+    Append-Log ("Uploading {0}/{1}: {2}" -f ($job.Index + 1), $job.Files.Count, $name)
+    $scpArgs = @(
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=20',
+        '-o', 'ServerAliveInterval=30',
+        $file,
+        $job.Target
+    )
+    $job.Proc = Start-Process -FilePath 'scp' -ArgumentList $scpArgs -NoNewWindow -PassThru
+}
+
+function Complete-ActiveJob {
+    $job = $script:ActiveJob
+    if ($null -eq $job) { return }
+
+    if ($job.Kind -eq 'upload') {
+        $code = 0
+        if ($job.Proc) { $code = $job.Proc.ExitCode }
+        if ($code -ne 0) {
+            Stop-JobTimer
+            $script:ActiveJob = $null
+            Reset-RemoteBusyState
+            $name = [System.IO.Path]::GetFileName($job.Files[$job.Index])
+            $msg = "scp failed for {0} (exit {1})" -f $name, $code
+            Set-Status 'Error.'
+            Append-Log ("UPLOAD FAILED: " + $msg)
+            [System.Windows.Forms.MessageBox]::Show($msg, 'Upload failed', 'OK', 'Error') | Out-Null
+            return
+        }
+        $job.Index = $job.Index + 1
+        if ($job.Index -lt $job.Files.Count) {
+            Start-UploadProcess $job
+            return
+        }
+        Stop-JobTimer
+        $script:ActiveJob = $null
+        Reset-RemoteBusyState
+        Append-Log ("Upload complete ({0} file(s))." -f $job.Files.Count)
+        if ($job.OnComplete) { & $job.OnComplete }
+        return
+    }
+
+    Flush-JobStderr $job
+    $code = 0
+    if ($job.Proc) { $code = $job.Proc.ExitCode }
+    $stdout = ''
+    $stderr = ''
+    if ($job.StdoutFile -and (Test-Path -LiteralPath $job.StdoutFile)) {
+        $stdout = Get-Content -LiteralPath $job.StdoutFile -Raw -ErrorAction SilentlyContinue
+    }
+    if ($job.StderrFile -and (Test-Path -LiteralPath $job.StderrFile)) {
+        $stderr = Get-Content -LiteralPath $job.StderrFile -Raw -ErrorAction SilentlyContinue
+    }
+    $onComplete = $job.OnComplete
+    $cleanup = $job.CleanupFiles
+    Stop-JobTimer
+    $script:ActiveJob = $null
+    if ($cleanup) {
+        try { Remove-Item -LiteralPath $cleanup -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    Reset-RemoteBusyState
+    if ($code -ne 0) {
+        $msg = if ($stderr) { $stderr.Trim() } else { ("ssh exit code " + $code) }
+        Set-Status 'Error.'
+        Append-Log ("REMOTE FAILED: " + $msg)
+        [System.Windows.Forms.MessageBox]::Show($msg, 'Server error', 'OK', 'Error') | Out-Null
+        return
+    }
+    if ($onComplete) { & $onComplete $stdout }
+}
+
+function Receive-ActiveJobTick {
+    try {
+        $job = $script:ActiveJob
+        if ($null -eq $job) { return }
+        Flush-JobStderr $job
+        if ($job.Proc) {
+            $job.Proc.Refresh()
+            if (-not $job.Proc.HasExited) { return }
+        }
+        Complete-ActiveJob
+    }
+    catch {
+        Append-Log ("JOB TICK ERROR: " + $_.Exception.Message)
+    }
+}
+
 function Start-RemoteJob {
     param(
         [string]$RemoteCmd,
@@ -251,7 +377,6 @@ function Start-RemoteJob {
     Set-Status $StatusMessage
     Append-Log $StatusMessage
 
-    # Pipe stdin through cat so sudo/node always see the JSON (sudo -n does not prompt).
     if (-not [string]::IsNullOrEmpty($StdinText)) {
         $RemoteCmd = "cat | $RemoteCmd"
     }
@@ -265,83 +390,30 @@ function Start-RemoteJob {
     }
 
     $sshArgs = Get-SshArgumentList $RemoteCmd
-    $worker = New-Object System.ComponentModel.BackgroundWorker
-    $worker.WorkerSupportsCancellation = $false
-    $worker.add_DoWork({
-        param($sender, $e)
-        $arg = $e.Argument
-        $psi = @{
-            FilePath               = 'ssh'
-            ArgumentList           = $arg.SshArgs
-            RedirectStandardOutput = $arg.StdoutFile
-            RedirectStandardError  = $arg.StderrFile
-            NoNewWindow            = $true
-            PassThru               = $true
-            Wait                   = $true
-        }
-        if ($arg.StdinFile) { $psi.RedirectStandardInput = $arg.StdinFile }
-        $proc = Start-Process @psi
-        $e.Result = @{
-            ExitCode = $proc.ExitCode
-            Stdout   = (Get-Content -LiteralPath $arg.StdoutFile -Raw -ErrorAction SilentlyContinue)
-            Stderr   = (Get-Content -LiteralPath $arg.StderrFile -Raw -ErrorAction SilentlyContinue)
-        }
-    })
+    $psi = @{
+        FilePath               = 'ssh'
+        ArgumentList           = $sshArgs
+        RedirectStandardOutput = $stdoutFile
+        RedirectStandardError  = $stderrFile
+        NoNewWindow            = $true
+        PassThru               = $true
+    }
+    if ($stdinFile) { $psi.RedirectStandardInput = $stdinFile }
+    $proc = Start-Process @psi
 
-    $timer = New-Object System.Windows.Forms.Timer
-    $script:ActiveTimer = $timer
-    $timer.Interval = 1500
-    $stderrPos = 0
-    $timer.add_Tick({
-        if (-not (Test-Path -LiteralPath $stderrFile)) { return }
-        $content = Get-Content -LiteralPath $stderrFile -Raw -ErrorAction SilentlyContinue
-        if ($null -eq $content) { return }
-        if ($content.Length -gt $stderrPos) {
-            $chunk = $content.Substring($stderrPos)
-            $stderrPos = $content.Length
-            foreach ($line in ($chunk -split "`n")) {
-                $t = $line.Trim()
-                if ($t) { Append-Log ("  server: " + $t) }
-            }
-        }
-    })
+    $cleanup = @($stdoutFile, $stderrFile)
+    if ($stdinFile) { $cleanup += $stdinFile }
 
-    $cleanupFiles = @($stdoutFile, $stderrFile)
-    if ($stdinFile) { $cleanupFiles += $stdinFile }
-
-    $worker.add_RunWorkerCompleted({
-        param($sender, $e)
-        if ($script:ActiveTimer) {
-            $script:ActiveTimer.Stop()
-            $script:ActiveTimer.Dispose()
-            $script:ActiveTimer = $null
-        }
-        try { Remove-Item -LiteralPath $cleanupFiles -Force -ErrorAction SilentlyContinue } catch { }
-        Reset-RemoteBusyState
-        if ($e.Error) {
-            Set-Status 'Error.'
-            Append-Log ("REMOTE FAILED: " + $e.Error.Message)
-            [System.Windows.Forms.MessageBox]::Show($e.Error.Message, 'Server error', 'OK', 'Error') | Out-Null
-            return
-        }
-        $result = $e.Result
-        if ($result.ExitCode -ne 0) {
-            $msg = if ($result.Stderr) { $result.Stderr.Trim() } else { ("ssh exit code " + $result.ExitCode) }
-            Set-Status 'Error.'
-            Append-Log ("REMOTE FAILED: " + $msg)
-            [System.Windows.Forms.MessageBox]::Show($msg, 'Server error', 'OK', 'Error') | Out-Null
-            return
-        }
-        & $OnComplete $result.Stdout
-    })
-
-    $timer.Start()
-    $worker.RunWorkerAsync(@{
-        SshArgs    = $sshArgs
-        StdoutFile = $stdoutFile
-        StderrFile = $stderrFile
-        StdinFile  = $stdinFile
-    })
+    $script:ActiveJob = @{
+        Kind         = 'ssh'
+        Proc         = $proc
+        StdoutFile   = $stdoutFile
+        StderrFile   = $stderrFile
+        StderrPos    = 0
+        CleanupFiles = $cleanup
+        OnComplete   = $OnComplete
+    }
+    Start-JobTimer
 }
 
 function Start-UploadJob {
@@ -368,53 +440,20 @@ function Start-UploadJob {
     }
 
     Set-Busy $true
-    $n = $FilePaths.Count
-    Set-Status ("Uploading 0/{0}..." -f $n)
-    Append-Log ("Uploading {0} file(s) via scp..." -f $n)
+    Append-Log ("Uploading {0} file(s) via scp..." -f $FilePaths.Count)
 
-    $target = "{0}:{1}/" -f (Get-SshTarget), $script:IncomingDir
-    $worker = New-Object System.ComponentModel.BackgroundWorker
-    $worker.WorkerReportsProgress = $true
-    $worker.add_DoWork({
-        param($sender, $e)
-        $arg = $e.Argument
-        $i = 0
-        foreach ($file in @($arg.Files)) {
-            $i++
-            $name = [System.IO.Path]::GetFileName($file)
-            $sender.ReportProgress([int](100 * ($i - 1) / $arg.Files.Count), ("Uploading {0}/{1}: {2}" -f $i, $arg.Files.Count, $name))
-            $scpArgs = @(
-                '-o', 'BatchMode=yes',
-                '-o', 'ConnectTimeout=20',
-                '-o', 'ServerAliveInterval=30',
-                $file,
-                $arg.Target
-            )
-            $proc = Start-Process -FilePath 'scp' -ArgumentList $scpArgs -NoNewWindow -PassThru -Wait
-            if ($proc.ExitCode -ne 0) {
-                throw ("scp failed for {0} (exit {1})" -f $name, $proc.ExitCode)
-            }
-        }
-        $e.Result = $arg.Files.Count
-    })
-    $worker.add_ProgressChanged({
-        param($sender, $e)
-        Set-Status ([string]$e.UserState)
-        Append-Log ([string]$e.UserState)
-    })
-    $worker.add_RunWorkerCompleted({
-        param($sender, $e)
-        Reset-RemoteBusyState
-        if ($e.Error) {
-            Set-Status 'Error.'
-            Append-Log ("UPLOAD FAILED: " + $e.Error.Message)
-            [System.Windows.Forms.MessageBox]::Show($e.Error.Message, 'Upload failed', 'OK', 'Error') | Out-Null
-            return
-        }
-        Append-Log ("Upload complete ({0} file(s))." -f $e.Result)
-        & $OnComplete
-    })
-    $worker.RunWorkerAsync(@{ Files = @($FilePaths); Target = $target })
+    $script:ActiveJob = @{
+        Kind       = 'upload'
+        Files      = @($FilePaths)
+        Index      = 0
+        Target     = ("{0}:{1}/" -f (Get-SshTarget), $script:IncomingDir)
+        Proc       = $null
+        OnComplete = $OnComplete
+        StderrFile = $null
+        StderrPos  = 0
+    }
+    Start-UploadProcess $script:ActiveJob
+    Start-JobTimer
 }
 
 # ---------- grid helpers ----------
@@ -997,6 +1036,7 @@ $script:Form.Add_FormClosing({
             "A server operation is still running (register/scan may take a long time).`n`nClose anyway? The server job will keep running in the background.",
             'Job in progress', 'YesNo', 'Warning')
         if ($ans -ne 'Yes') { $e.Cancel = $true }
+        else { Stop-JobTimer; $script:ActiveJob = $null }
     }
 })
 
