@@ -1,4 +1,4 @@
-<#
+﻿<#
     FankhauserLibrary.ps1 - Windows GUI for Fankhauser Audio.
 
     Uploads large audiobooks over SSH/SCP (bypasses Cloudflare's ~100 MB cap)
@@ -10,23 +10,73 @@
     a second runtime for no gain.
 
     Requirements (Windows):
-      - OpenSSH client (Win10/11). Key-based auth — BatchMode is on, so a
+      - OpenSSH client (Win10/11). Key-based auth; BatchMode is on, so a
         password prompt will fail fast instead of hanging the GUI.
 
-    Requirements (server, one-time — see README):
+    Requirements (server, one-time - see README):
       - /app/library-tool.js deployed
       - NOPASSWD sudo rule for: /usr/bin/node /app/library-tool.js *
 
-    Run:
-      powershell -STA -File .\FankhauserLibrary.ps1
-    (from a console the first time so errors are visible)
+    Run (preferred):
+      double-click FankhauserLibrary.cmd
+    Or:
+      powershell -STA -ExecutionPolicy Bypass -File .\FankhauserLibrary.ps1
 
-    Connection settings are saved to %APPDATA%\FankhauserAudio\library.json
+    Logs: %APPDATA%\FankhauserAudio\library.log
+    Connection settings: %APPDATA%\FankhauserAudio\library.json
 #>
+
+$script:LogDir  = Join-Path $env:APPDATA 'FankhauserAudio'
+$script:LogFile = Join-Path $script:LogDir 'library.log'
+
+function Write-LibLog([string]$msg) {
+    try {
+        if (-not (Test-Path -LiteralPath $script:LogDir)) {
+            New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
+        }
+        $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
+        Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+        if ($script:LogBox) {
+            $script:LogBox.AppendText(('[{0}] {1}{2}' -f (Get-Date -Format 'HH:mm:ss'), $msg, [Environment]::NewLine))
+        }
+    }
+    catch { }
+}
+
+function Show-StartupError($err) {
+    $text = if ($null -eq $err) { 'Unknown startup error.' } else { ($err | Out-String).Trim() }
+    Write-LibLog ("STARTUP FAILED: " + $text)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        [System.Windows.Forms.MessageBox]::Show(
+            ($text + [Environment]::NewLine + [Environment]::NewLine + 'Log: ' + $script:LogFile),
+            'Fankhauser Library failed to start',
+            'OK', 'Error') | Out-Null
+    }
+    catch {
+        Write-Host $text
+        Write-Host ("Log: " + $script:LogFile)
+    }
+}
+
+trap {
+    Show-StartupError $_
+    break
+}
+
+Write-LibLog ("starting  PS={0}  STA={1}  file={2}" -f $PSVersionTable.PSVersion, [System.Threading.Thread]::CurrentThread.GetApartmentState(), $PSCommandPath)
+
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    Write-LibLog 'not STA - relaunching powershell.exe -STA'
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+        '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath
+    ) -Wait -PassThru
+    exit $p.ExitCode
+}
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName Microsoft.VisualBasic
+[System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:Server      = 'fankhaudible'
 $script:User        = 'fankadmin'
@@ -77,8 +127,7 @@ function Set-Status([string]$msg) {
 }
 
 function Append-Log([string]$msg) {
-    if (-not $script:LogBox) { return }
-    $script:LogBox.AppendText(("[{0}] {1}{2}" -f (Get-Date -Format 'HH:mm:ss'), $msg, [Environment]::NewLine))
+    Write-LibLog $msg
 }
 
 function Set-Busy([bool]$busy) {
@@ -92,12 +141,12 @@ function Set-Busy([bool]$busy) {
     }
     if ($script:Progress) {
         if ($busy) {
-            $script:Progress.Style = 'Marquee'
+            try { $script:Progress.Style = 'Marquee' } catch { $script:Progress.Style = 'Continuous' }
             $script:Progress.Visible = $true
         }
         else {
             $script:Progress.Visible = $false
-            $script:Progress.Style = 'Blocks'
+            try { $script:Progress.Style = 'Blocks' } catch { }
         }
     }
 }
@@ -114,22 +163,20 @@ function Register-SafeClickHandler {
         catch [System.Management.Automation.PipelineStoppedException] {
             Reset-RemoteBusyState
             Append-Log 'Operation interrupted (console Ctrl+C). Try again, or close and reopen the app.'
-            Set-Status 'Interrupted — ready.'
+            Set-Status 'Interrupted - ready.'
         }
-    })
+        catch {
+            Append-Log ("ERROR: " + $_.Exception.Message)
+            [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Error', 'OK', 'Error') | Out-Null
+        }
+    }.GetNewClosure())
 }
 
 function Install-CtrlCHandler {
     [Console]::add_CancelKeyPress({
         param($sender, $e)
         $e.Cancel = $true
-        if ($null -eq $script:Form -or -not $script:Form.IsHandleCreated) { return }
-        $script:Form.BeginInvoke([System.Windows.Forms.MethodInvoker]{
-            Append-Log 'Ctrl+C ignored. Close the window to exit, or wait for the server job to finish.'
-            if ($script:RemoteBusy) {
-                Set-Status 'Server job still running — watch the log for progress.'
-            }
-        }) | Out-Null
+        Write-LibLog 'Ctrl+C ignored. Close the window to exit, or wait for the server job to finish.'
     })
 }
 
@@ -605,7 +652,7 @@ function Register-Unregistered {
         return
     }
 
-    $msg = "Register {0} file(s)?`n`nLarge stereo m4b files are transcoded on the server (often 15–45 min per book). The window stays responsive; watch the log for ffmpeg progress." -f $batch.Count
+    $msg = "Register {0} file(s)?`n`nLarge stereo m4b files are transcoded on the server (often 15-45 min per book). The window stays responsive; watch the log for ffmpeg progress." -f $batch.Count
     if ([System.Windows.Forms.MessageBox]::Show($msg, 'Confirm', 'YesNo', 'Question') -ne 'Yes') { return }
 
     $json = @($batch) | ConvertTo-Json -Depth 10 -Compress
@@ -613,7 +660,7 @@ function Register-Unregistered {
     Start-RemoteJob `
         -RemoteCmd ((Get-ToolCommand 'register' $qInc) + ' -') `
         -StdinText $json `
-        -StatusMessage ("Registering {0} file(s) — see log for server progress..." -f $batch.Count) `
+        -StatusMessage ("Registering {0} file(s) - see log for server progress..." -f $batch.Count) `
         -OnComplete {
             param([string]$Stdout)
             try {
@@ -685,6 +732,7 @@ function Discard-SelectedIncoming {
 }
 
 function New-Book {
+    Add-Type -AssemblyName Microsoft.VisualBasic
     $title = [Microsoft.VisualBasic.Interaction]::InputBox('Book title:', 'New book', '')
     if ([string]::IsNullOrWhiteSpace($title)) { return }
     $author = [Microsoft.VisualBasic.Interaction]::InputBox('Author:', 'New book', 'Unknown')
@@ -731,6 +779,7 @@ function Guess-Books {
 }
 
 # ---------- UI ----------
+try {
 $script:Form = New-Object System.Windows.Forms.Form
 $script:Form.Text = 'Fankhauser Audio - Library Manager'
 $script:Form.Size = New-Object System.Drawing.Size(1100, 720)
@@ -869,8 +918,7 @@ $script:Progress = New-Object System.Windows.Forms.ProgressBar
 $script:Progress.Location = '8,62'; $script:Progress.Size = '1070,12'
 $script:Progress.Anchor = 'Top,Left,Right'
 $script:Progress.Visible = $false
-$script:Progress.Style = 'Marquee'
-$script:Progress.MarqueeAnimationSpeed = 30
+$script:Progress.Style = 'Continuous'
 
 $script:LogBox = New-Object System.Windows.Forms.TextBox
 $script:LogBox.Multiline = $true; $script:LogBox.ScrollBars = 'Vertical'; $script:LogBox.ReadOnly = $true
@@ -927,4 +975,12 @@ Register-SafeClickHandler $btnNewBook  { New-Book }
 Register-SafeClickHandler $btnGuess    { Guess-Books }
 
 Append-Log 'Ready. Connection settings persist in %APPDATA%\FankhauserAudio\library.json'
+$script:Form.Add_Shown({ Write-LibLog 'window shown' })
+Write-LibLog 'showing window'
 [void]$script:Form.ShowDialog()
+Write-LibLog 'window closed'
+}
+catch {
+    Show-StartupError $_
+    exit 1
+}
