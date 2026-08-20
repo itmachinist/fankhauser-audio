@@ -63,6 +63,7 @@ Browser
 ├── backfill-chapters.js      # re-extract chapters + duration for existing tracks (ffprobe)
 ├── probe-chapters.js         # diagnostic: compare music-metadata vs ffprobe chapter detection
 └── tools/
+    ├── FankhauserLibrary.cmd # Windows launcher (double-click this)
     └── FankhauserLibrary.ps1 # Windows GUI: scp upload + register (PowerShell 5.1 + OpenSSH)
 ```
 
@@ -271,7 +272,12 @@ website. Two paths:
   registers them via `library-tool.js` (ffprobe chapters + duration, then optional
   ffmpeg transcode). Requires the sudoers rule above, SSH key auth, and OpenSSH.
 
-  Run: `powershell -STA -File .\FankhauserLibrary.ps1`
+  Run **`tools/FankhauserLibrary.cmd`** (double-click). That launches PowerShell
+  in STA mode, bypasses execution policy, and appends errors to
+  `%APPDATA%\FankhauserAudio\library.log`. If the window still fails to open,
+  that log file will contain the reason. Alternative:
+
+  `powershell -STA -ExecutionPolicy Bypass -File .\FankhauserLibrary.ps1`
 
   The GUI stays responsive during long transcodes (15–45 min for a stereo m4b),
   streams ffmpeg progress into the log, guesses book titles from filenames, and
@@ -282,8 +288,8 @@ website. Two paths:
   (DB, ffprobe, ffmpeg) is already Node on the server. Rewriting the client in
   C# / Electron / Python would add another runtime for a one-person admin tool.
 
-  Copy the script from the repo (`tools/FankhauserLibrary.ps1`) to the PC after
-  each upgrade; it is not served by the website.
+  Copy `tools/FankhauserLibrary.cmd` and `tools/FankhauserLibrary.ps1` onto the
+  Windows PC after each upgrade; they are not served by the website.
 
 ---
 
