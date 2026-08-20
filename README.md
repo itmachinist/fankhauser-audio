@@ -59,11 +59,11 @@ Browser
 │   └── admin.js              # admin user management (+ legacy per-user library grants, now unused)
 ├── public/
 │   └── index.html            # entire SPA; feature regions marked with <!-- fankhauser-* --> comments
-├── library-tool.js           # server helper for the PowerShell GUI (scan / register / create-book)
+├── library-tool.js           # server helper for the library GUI (ping / scan / register / create-book / discard)
 ├── backfill-chapters.js      # re-extract chapters + duration for existing tracks (ffprobe)
 ├── probe-chapters.js         # diagnostic: compare music-metadata vs ffprobe chapter detection
 └── tools/
-    └── FankhauserLibrary.ps1 # Windows GUI to upload + register audiobooks over SSH (add this from your PC)
+    └── FankhauserLibrary.ps1 # Windows GUI: scp upload + register (PowerShell 5.1 + OpenSSH)
 ```
 
 ### Frontend feature blocks (inside `public/index.html`)
@@ -266,10 +266,24 @@ Cloudflare caps uploads at ~100 MB, so large m4b files cannot be added through t
 website. Two paths:
 
 - **Small files / covers:** upload via the web admin UI (covers are tiny; fine through Cloudflare).
-- **Large audiobooks:** use the PowerShell GUI (`tools/FankhauserLibrary.ps1`), which
-  `scp`s the file straight to the server (bypassing Cloudflare) and registers it via
-  `library-tool.js` (extracts chapters + duration with ffprobe). Requires the sudoers
-  rule above and SSH access.
+- **Large audiobooks:** use the PowerShell GUI (`tools/FankhauserLibrary.ps1`) on the
+  Windows PC. It `scp`s files straight to the server (bypassing Cloudflare) and
+  registers them via `library-tool.js` (ffprobe chapters + duration, then optional
+  ffmpeg transcode). Requires the sudoers rule above, SSH key auth, and OpenSSH.
+
+  Run: `powershell -STA -File .\FankhauserLibrary.ps1`
+
+  The GUI stays responsive during long transcodes (15–45 min for a stereo m4b),
+  streams ffmpeg progress into the log, guesses book titles from filenames, and
+  saves connection settings to `%APPDATA%\FankhauserAudio\library.json`. Drag-and-drop
+  audio files onto the window to upload.
+
+  This stays PowerShell on purpose: Windows already has it, and the heavy work
+  (DB, ffprobe, ffmpeg) is already Node on the server. Rewriting the client in
+  C# / Electron / Python would add another runtime for a one-person admin tool.
+
+  Copy the script from the repo (`tools/FankhauserLibrary.ps1`) to the PC after
+  each upgrade; it is not served by the website.
 
 ---
 
@@ -279,7 +293,10 @@ Run from `/app` (most need DB + ffprobe; run as a user with access):
 
 - `node backfill-chapters.js` — re-extract chapters/duration for every existing track.
 - `node probe-chapters.js` — show, per track, how many chapters music-metadata vs ffprobe sees.
-- `sudo node library-tool.js scan <incomingDir>` — JSON inventory (books, incoming files, registered tracks).
+- `sudo node library-tool.js ping` — sanity-check node + helper.
+- `sudo node library-tool.js scan <incomingDir>` — JSON inventory (books, incoming files, registered tracks, orphans).
+- `sudo node library-tool.js register <incomingDir> -` — register incoming files (JSON array on stdin).
+- `sudo node library-tool.js discard <incomingDir> -` — delete incoming files (JSON `{files:[...]}` on stdin).
 
 ---
 
