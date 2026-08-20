@@ -8,9 +8,13 @@
  * falling back to music-metadata for duration only if ffprobe is unavailable.
  *
  * Subcommands:
- *   scan   <incomingDir>
- *   register <incomingDir> <base64-json>     payload: [{file, bookId, trackNumber, title}]
- *   create-book <base64-json>                payload: {title, author}
+ *   ping
+ *   scan        <incomingDir>
+ *   register    <incomingDir> [base64-json|-]   payload: [{file, bookId, trackNumber, title}]
+ *   create-book [base64-json|-]                 payload: {title, author}
+ *   discard     <incomingDir> [base64-json|-]   payload: {files:["a.m4b"]} or ["a.m4b"]
+ *
+ * Payloads may be a base64 argv token (legacy) or JSON on stdin (pass "-" or omit).
  */
 
 const fs = require('fs');
@@ -96,9 +100,19 @@ function listIncoming(incomingDir) {
     return result.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function readPayload(b64) {
-    if (!b64) throw new Error('missing payload');
-    return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+async function readStdin() {
+    const bufs = [];
+    for await (const chunk of process.stdin) bufs.push(chunk);
+    return Buffer.concat(bufs).toString('utf8').trim();
+}
+
+async function readPayload(arg) {
+    if (!arg || arg === '-') {
+        const raw = await readStdin();
+        if (!raw) throw new Error('missing payload');
+        return JSON.parse(raw);
+    }
+    return JSON.parse(Buffer.from(arg, 'base64').toString('utf8'));
 }
 
 async function cmdScan(incomingDir) {
@@ -144,15 +158,24 @@ async function cmdRegister(incomingDir, b64) {
             const destName = crypto.randomUUID() + ext;
             const dest = path.join(UPLOADS_BOOKS, destName);
 
+            process.stderr.write(`register: copying ${safeName}\n`);
             fs.copyFileSync(src, dest);
             matchOwner(dest);
 
+            // Probe chapters/duration before transcode — ffmpeg re-encode can drop chapter atoms.
+            process.stderr.write(`register: probing ${safeName}...\n`);
+            const meta = await extractMeta(dest, safeName);
+
+            process.stderr.write(`register: optimizing ${safeName}...\n`);
             const opt = await optimizeAudioFile(dest);
             const finalAbs = opt.path;
             const finalName = path.basename(finalAbs);
-
-            const meta = await extractMeta(finalAbs, safeName);
             const enc = opt.probe;
+
+            // If transcode ran, duration may change; keep pre-transcode chapters.
+            if (opt.changed && enc.durationSeconds != null) {
+                meta.durationSeconds = enc.durationSeconds;
+            }
 
             const ins = await pool.query(
                 `INSERT INTO tracks (book_id, title, track_number, file_path, duration_seconds, chapters,
@@ -207,12 +230,42 @@ async function cmdCreateBook(b64) {
     out({ ok: true, bookId: r.rows[0].id });
 }
 
+async function cmdDiscard(incomingDir, b64) {
+    const p = await readPayload(b64);
+    const files = Array.isArray(p) ? p : [].concat(p.files || []);
+    const results = [];
+    for (const f of files) {
+        const safeName = path.basename(String(typeof f === 'string' ? f : (f && f.file) || ''));
+        try {
+            if (!safeName) throw new Error('no file');
+            const src = path.join(incomingDir, safeName);
+            if (!fs.existsSync(src)) throw new Error('source not found: ' + safeName);
+            fs.unlinkSync(src);
+            results.push({ file: safeName, ok: true });
+        } catch (e) {
+            results.push({ file: safeName, ok: false, error: e.message });
+        }
+    }
+    out({ ok: true, results });
+}
+
+function cmdPing() {
+    out({
+        ok: true,
+        node: process.version,
+        pid: process.pid,
+        uploadRoot: UPLOAD_ROOT
+    });
+}
+
 (async () => {
     const [cmd, a1, a2] = process.argv.slice(2);
     try {
-        if (cmd === 'scan') await cmdScan(a1 || '');
+        if (cmd === 'ping') cmdPing();
+        else if (cmd === 'scan') await cmdScan(a1 || '');
         else if (cmd === 'register') await cmdRegister(a1 || '', a2);
         else if (cmd === 'create-book') await cmdCreateBook(a1);
+        else if (cmd === 'discard') await cmdDiscard(a1 || '', a2);
         else throw new Error('unknown command: ' + cmd);
         await pool.end();
     } catch (e) {

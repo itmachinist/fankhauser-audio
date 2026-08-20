@@ -1,216 +1,136 @@
 <#
-    FankhauserLibrary.ps1 - GUI manager for Fankhauser Audio.
+    FankhauserLibrary.ps1 - Windows GUI for Fankhauser Audio.
 
-    Talks to the server over the built-in Windows OpenSSH client (ssh + scp).
-    Lets you: load library state, upload audio files, see registered vs unregistered,
-    assign a book to unregistered files, and register them in bulk.
+    Uploads large audiobooks over SSH/SCP (bypasses Cloudflare's ~100 MB cap)
+    and registers them via /app/library-tool.js (chapters, duration, transcode).
 
-    Requirements on the WINDOWS side:
-      - OpenSSH client (ships with Win10/11). Key-based auth strongly recommended
-        so ssh/scp don't stop to prompt for a password.
+    Why PowerShell (not a rewrite): this is a one-person Windows admin tool.
+    Windows already has PowerShell + OpenSSH; the heavy lifting (DB, ffprobe,
+    ffmpeg) stays in Node on the server. A C#/Electron/Python client would add
+    a second runtime for no gain.
 
-    Requirements on the SERVER side (one-time, see notes at bottom of this file):
-      - /app/library-tool.js deployed.
-      - A NOPASSWD sudo rule allowing the helper to run as root.
+    Requirements (Windows):
+      - OpenSSH client (Win10/11). Key-based auth — BatchMode is on, so a
+        password prompt will fail fast instead of hanging the GUI.
 
-    This is a first working version - run it from a PowerShell console so any
-    errors are visible.
+    Requirements (server, one-time — see README):
+      - /app/library-tool.js deployed
+      - NOPASSWD sudo rule for: /usr/bin/node /app/library-tool.js *
+
+    Run:
+      powershell -STA -File .\FankhauserLibrary.ps1
+    (from a console the first time so errors are visible)
+
+    Connection settings are saved to %APPDATA%\FankhauserAudio\library.json
 #>
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
 
-# ---------- shared config (edit defaults to taste) ----------
-$script:Server      = 'fankhaudible'                 # ssh host/IP (same as your `ssh user@HERE`)
+$script:Server      = 'fankhaudible'
 $script:User        = 'fankadmin'
-$script:NodePath    = '/usr/bin/node'                # must match `command -v node` on the server
+$script:NodePath    = '/usr/bin/node'
 $script:IncomingDir = '/home/fankadmin/incoming'
 $script:ToolPath    = '/app/library-tool.js'
 $script:Books       = @()
+$script:RemoteBusy  = $false
+$script:ActiveTimer = $null
+$script:ConfigPath  = Join-Path $env:APPDATA 'FankhauserAudio\library.json'
 
-# ---------- remote helpers ----------
-function Invoke-Remote {
-    param([string]$RemoteCmd)
-    $target = "$($script:User)@$($script:Server)"
-    # capture stdout only; helper prints diagnostics to stderr
-    $raw = & ssh $target $RemoteCmd 2>$null
-    if ($null -eq $raw) { return '' }
-    return ($raw -join "`n")
-}
-
-function Invoke-RemoteJson {
-    param([string]$RemoteCmd)
-    $text = Invoke-Remote $RemoteCmd
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        throw "No response from server. Check SSH connectivity, the node path, and the sudo rule."
+# ---------- config persist ----------
+function Import-LibraryConfig {
+    if (-not (Test-Path -LiteralPath $script:ConfigPath)) { return }
+    try {
+        $c = Get-Content -LiteralPath $script:ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($c.Server)      { $script:Server      = [string]$c.Server }
+        if ($c.User)        { $script:User        = [string]$c.User }
+        if ($c.NodePath)    { $script:NodePath    = [string]$c.NodePath }
+        if ($c.IncomingDir) { $script:IncomingDir = [string]$c.IncomingDir }
+        if ($c.ToolPath)    { $script:ToolPath    = [string]$c.ToolPath }
     }
-    try { return ($text | ConvertFrom-Json) }
-    catch { throw "Could not parse server response as JSON:`n$text" }
+    catch { }
 }
 
+function Export-LibraryConfig {
+    Sync-Config
+    $dir = Split-Path -Parent $script:ConfigPath
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $json = (@{
+        Server      = $script:Server
+        User        = $script:User
+        NodePath    = $script:NodePath
+        IncomingDir = $script:IncomingDir
+        ToolPath    = $script:ToolPath
+    } | ConvertTo-Json)
+    [System.IO.File]::WriteAllText($script:ConfigPath, $json, (New-Object System.Text.UTF8Encoding $false))
+}
+
+Import-LibraryConfig
+
+# ---------- UI helpers ----------
 function Set-Status([string]$msg) {
-    $script:StatusLabel.Text = $msg
-    $script:Form.Refresh()
+    if ($script:StatusLabel) { $script:StatusLabel.Text = $msg }
+    if ($script:Form) { $script:Form.Refresh() }
 }
 
 function Append-Log([string]$msg) {
+    if (-not $script:LogBox) { return }
     $script:LogBox.AppendText(("[{0}] {1}{2}" -f (Get-Date -Format 'HH:mm:ss'), $msg, [Environment]::NewLine))
 }
 
-# ---------- actions ----------
-function Refresh-Library {
-    try {
-        Set-Status 'Loading from server...'
-        $cmd  = "sudo $($script:NodePath) $($script:ToolPath) scan $($script:IncomingDir)"
-        $data = Invoke-RemoteJson $cmd
-
-        if (-not $data.ok) { throw ("Server error: " + $data.error) }
-
-        $script:Books = @($data.books)
-
-        # rebuild the Book combo column item list
-        $script:ColBook.Items.Clear()
-        foreach ($b in $script:Books) { [void]$script:ColBook.Items.Add(("{0}  #{1}" -f $b.title, $b.id)) }
-
-        $script:Grid.Rows.Clear()
-
-        # registered tracks (read-only)
-        foreach ($t in @($data.registered)) {
-            $bookDisplay = "{0}  #{1}" -f $t.book_title, $t.book_id
-            $info = ("{0} ch" -f $t.chapter_count)
-            if ($t.duration_seconds) { $info += (", {0}" -f (Format-Duration $t.duration_seconds)) }
-            $i = $script:Grid.Rows.Add(
-                [System.IO.Path]::GetFileName($t.file_path),
-                '',
-                'Registered',
-                $bookDisplay,
-                $t.title,
-                $t.track_number,
-                $info
-            )
-            $row = $script:Grid.Rows[$i]
-            $row.ReadOnly = $true
-            $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(235, 245, 235)
-            $row.Tag = [pscustomobject]@{ Status = 'registered'; FileName = [System.IO.Path]::GetFileName($t.file_path); TrackId = $t.track_id }
-        }
-
-        # incoming files (unregistered, editable)
-        foreach ($f in @($data.incoming)) {
-            $defaultTitle = [System.IO.Path]::GetFileNameWithoutExtension($f.name)
-            $i = $script:Grid.Rows.Add(
-                $f.name,
-                ("{0} MB" -f $f.sizeMB),
-                'Unregistered',
-                $null,
-                $defaultTitle,
-                1,
-                'pick a book ->'
-            )
-            $row = $script:Grid.Rows[$i]
-            $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(255, 248, 225)
-            $row.Tag = [pscustomobject]@{ Status = 'incoming'; FileName = $f.name; TrackId = $null }
-        }
-
-        # orphans (on disk under uploads/books but no DB row) - informational
-        $orphanCount = @($data.orphans).Count
-        Set-Status ("Loaded: {0} registered, {1} unregistered, {2} orphan file(s)." -f @($data.registered).Count, @($data.incoming).Count, $orphanCount)
-        Append-Log ("Refreshed. {0} books, {1} incoming, {2} registered." -f $script:Books.Count, @($data.incoming).Count, @($data.registered).Count)
-        if ($orphanCount -gt 0) { Append-Log ("Note: {0} orphan file(s) in uploads/books with no track row." -f $orphanCount) }
+function Set-Busy([bool]$busy) {
+    $script:RemoteBusy = $busy
+    $enabled = -not $busy
+    foreach ($b in @(
+        $script:BtnRefresh, $script:BtnTest, $script:BtnUpload, $script:BtnRegister,
+        $script:BtnDiscard, $script:BtnNewBook, $script:BtnGuess
+    )) {
+        if ($b) { $b.Enabled = $enabled }
     }
-    catch {
-        Set-Status 'Error.'
-        Append-Log ("REFRESH FAILED: " + $_.Exception.Message)
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Refresh failed', 'OK', 'Error') | Out-Null
+    if ($script:Progress) {
+        if ($busy) {
+            $script:Progress.Style = 'Marquee'
+            $script:Progress.Visible = $true
+        }
+        else {
+            $script:Progress.Visible = $false
+            $script:Progress.Style = 'Blocks'
+        }
     }
 }
 
-function Upload-Files {
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Multiselect = $true
-    $dlg.Filter = 'Audio files|*.m4b;*.m4a;*.mp3;*.aac;*.ogg;*.flac;*.wav|All files|*.*'
-    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+function Reset-RemoteBusyState { Set-Busy $false }
 
-    try {
-        Invoke-Remote ("mkdir -p {0}" -f $script:IncomingDir) | Out-Null
-        $target = "$($script:User)@$($script:Server):$($script:IncomingDir)/"
-        foreach ($file in $dlg.FileNames) {
-            Set-Status ("Uploading {0} ..." -f [System.IO.Path]::GetFileName($file))
-            Append-Log ("scp -> " + [System.IO.Path]::GetFileName($file))
-            & scp $file $target
-            if ($LASTEXITCODE -ne 0) { Append-Log ("  scp exit code " + $LASTEXITCODE) }
+function Register-SafeClickHandler {
+    param(
+        [System.Windows.Forms.Button]$Button,
+        [scriptblock]$Action
+    )
+    $Button.Add_Click({
+        try { & $Action }
+        catch [System.Management.Automation.PipelineStoppedException] {
+            Reset-RemoteBusyState
+            Append-Log 'Operation interrupted (console Ctrl+C). Try again, or close and reopen the app.'
+            Set-Status 'Interrupted — ready.'
         }
-        Set-Status 'Upload complete. Refreshing...'
-        Refresh-Library
-    }
-    catch {
-        Append-Log ("UPLOAD FAILED: " + $_.Exception.Message)
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Upload failed', 'OK', 'Error') | Out-Null
-    }
+    })
 }
 
-function Register-Unregistered {
-    $batch = New-Object System.Collections.ArrayList
-    foreach ($row in $script:Grid.Rows) {
-        if ($null -eq $row.Tag) { continue }
-        if ($row.Tag.Status -ne 'incoming') { continue }
-        $bookCell = [string]$row.Cells['colBook'].Value
-        if ([string]::IsNullOrWhiteSpace($bookCell)) { continue }   # untouched - no book assigned
-        if ($bookCell -notmatch '#(\d+)\s*$') { continue }
-        $bookId = [int]$Matches[1]
-        $title  = [string]$row.Cells['colTitle'].Value
-        $track  = 1
-        [int]::TryParse([string]$row.Cells['colTrack'].Value, [ref]$track) | Out-Null
-        [void]$batch.Add(@{ file = $row.Tag.FileName; bookId = $bookId; trackNumber = $track; title = $title })
-    }
-
-    if ($batch.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("No unregistered files have a book assigned. Pick a book in the Book column first.", 'Nothing to register', 'OK', 'Information') | Out-Null
-        return
-    }
-
-    if ([System.Windows.Forms.MessageBox]::Show(("Register {0} file(s)?" -f $batch.Count), 'Confirm', 'YesNo', 'Question') -ne 'Yes') { return }
-
-    try {
-        Set-Status ("Registering {0} file(s)..." -f $batch.Count)
-        $json = @($batch) | ConvertTo-Json -Depth 10 -Compress
-        $b64  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
-        $cmd  = "sudo $($script:NodePath) $($script:ToolPath) register $($script:IncomingDir) $b64"
-        $data = Invoke-RemoteJson $cmd
-
-        if (-not $data.ok) { throw ("Server error: " + $data.error) }
-
-        foreach ($r in @($data.results)) {
-            if ($r.ok) { Append-Log ("OK    {0}  (track {1}, {2} chapters)" -f $r.file, $r.trackId, $r.chapterCount) }
-            else       { Append-Log ("FAIL  {0}  - {1}" -f $r.file, $r.error) }
-        }
-        Set-Status 'Register complete. Refreshing...'
-        Refresh-Library
-    }
-    catch {
-        Append-Log ("REGISTER FAILED: " + $_.Exception.Message)
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Register failed', 'OK', 'Error') | Out-Null
-    }
-}
-
-function New-Book {
-    $title = [Microsoft.VisualBasic.Interaction]::InputBox('Book title:', 'New book', '')
-    if ([string]::IsNullOrWhiteSpace($title)) { return }
-    $author = [Microsoft.VisualBasic.Interaction]::InputBox('Author:', 'New book', 'Unknown')
-
-    try {
-        $json = @{ title = $title; author = $author } | ConvertTo-Json -Depth 10 -Compress
-        $b64  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
-        $cmd  = "sudo $($script:NodePath) $($script:ToolPath) create-book $b64"
-        $data = Invoke-RemoteJson $cmd
-        if (-not $data.ok) { throw ("Server error: " + $data.error) }
-        Append-Log ("Created book '{0}' (id {1})." -f $title, $data.bookId)
-        Refresh-Library
-    }
-    catch {
-        Append-Log ("NEW BOOK FAILED: " + $_.Exception.Message)
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'New book failed', 'OK', 'Error') | Out-Null
-    }
+function Install-CtrlCHandler {
+    [Console]::add_CancelKeyPress({
+        param($sender, $e)
+        $e.Cancel = $true
+        if ($null -eq $script:Form -or -not $script:Form.IsHandleCreated) { return }
+        $script:Form.BeginInvoke([System.Windows.Forms.MethodInvoker]{
+            Append-Log 'Ctrl+C ignored. Close the window to exit, or wait for the server job to finish.'
+            if ($script:RemoteBusy) {
+                Set-Status 'Server job still running — watch the log for progress.'
+            }
+        }) | Out-Null
+    })
 }
 
 function Format-Duration([int]$secs) {
@@ -219,18 +139,610 @@ function Format-Duration([int]$secs) {
     return ('{0}:{1:D2}' -f $ts.Minutes, $ts.Seconds)
 }
 
+function ConvertTo-RemoteQuoted([string]$s) {
+    return ("'" + ($s -replace "'", "'\''") + "'")
+}
+
+function Get-SshTarget { return "$($script:User)@$($script:Server)" }
+
+function Get-SshArgumentList([string]$RemoteCmd) {
+    return @(
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=20',
+        '-o', 'ServerAliveInterval=30',
+        '-o', 'ServerAliveCountMax=120',
+        (Get-SshTarget),
+        $RemoteCmd
+    )
+}
+
+function Get-ToolCommand {
+    param([string]$Subcommand, [string]$IncomingQuoted)
+    $sudo = "sudo -n $($script:NodePath) $($script:ToolPath) $Subcommand"
+    if ($PSBoundParameters.ContainsKey('IncomingQuoted') -and $IncomingQuoted) {
+        return "$sudo $IncomingQuoted"
+    }
+    return $sudo
+}
+
+function ConvertFrom-ServerJson([string]$text) {
+    if ([string]::IsNullOrWhiteSpace($text)) { throw 'No response from server. Check SSH connectivity, the node path, and the sudo rule.' }
+    $start = $text.IndexOf('{')
+    $end = $text.LastIndexOf('}')
+    if ($start -lt 0 -or $end -le $start) { throw "Could not parse server response as JSON:`n$text" }
+    $slice = $text.Substring($start, $end - $start + 1)
+    try { return ($slice | ConvertFrom-Json) }
+    catch { throw "Could not parse server response as JSON:`n$text" }
+}
+
+function ConvertTo-Utf8NoBomFile([string]$path, [string]$content) {
+    [System.IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Sync-Config {
+    if ($script:TbServer)   { $script:Server      = $script:TbServer.Text.Trim() }
+    if ($script:TbUser)     { $script:User        = $script:TbUser.Text.Trim() }
+    if ($script:TbNode)     { $script:NodePath    = $script:TbNode.Text.Trim() }
+    if ($script:TbIncoming) { $script:IncomingDir = $script:TbIncoming.Text.Trim() }
+}
+
+# ---------- remote jobs (off the UI thread) ----------
+function Start-RemoteJob {
+    param(
+        [string]$RemoteCmd,
+        [string]$StatusMessage,
+        [string]$StdinText,
+        [scriptblock]$OnComplete
+    )
+    if ($script:RemoteBusy) {
+        [System.Windows.Forms.MessageBox]::Show('A server operation is already running. Please wait.', 'Busy', 'OK', 'Information') | Out-Null
+        return
+    }
+
+    Sync-Config
+    Set-Busy $true
+    Set-Status $StatusMessage
+    Append-Log $StatusMessage
+
+    # Pipe stdin through cat so sudo/node always see the JSON (sudo -n does not prompt).
+    if (-not [string]::IsNullOrEmpty($StdinText)) {
+        $RemoteCmd = "cat | $RemoteCmd"
+    }
+
+    $stdoutFile = [System.IO.Path]::GetTempFileName()
+    $stderrFile = [System.IO.Path]::GetTempFileName()
+    $stdinFile  = $null
+    if (-not [string]::IsNullOrEmpty($StdinText)) {
+        $stdinFile = [System.IO.Path]::GetTempFileName()
+        ConvertTo-Utf8NoBomFile $stdinFile $StdinText
+    }
+
+    $sshArgs = Get-SshArgumentList $RemoteCmd
+    $worker = New-Object System.ComponentModel.BackgroundWorker
+    $worker.WorkerSupportsCancellation = $false
+    $worker.add_DoWork({
+        param($sender, $e)
+        $arg = $e.Argument
+        $psi = @{
+            FilePath               = 'ssh'
+            ArgumentList           = $arg.SshArgs
+            RedirectStandardOutput = $arg.StdoutFile
+            RedirectStandardError  = $arg.StderrFile
+            NoNewWindow            = $true
+            PassThru               = $true
+            Wait                   = $true
+        }
+        if ($arg.StdinFile) { $psi.RedirectStandardInput = $arg.StdinFile }
+        $proc = Start-Process @psi
+        $e.Result = @{
+            ExitCode = $proc.ExitCode
+            Stdout   = (Get-Content -LiteralPath $arg.StdoutFile -Raw -ErrorAction SilentlyContinue)
+            Stderr   = (Get-Content -LiteralPath $arg.StderrFile -Raw -ErrorAction SilentlyContinue)
+        }
+    })
+
+    $timer = New-Object System.Windows.Forms.Timer
+    $script:ActiveTimer = $timer
+    $timer.Interval = 1500
+    $stderrPos = 0
+    $timer.add_Tick({
+        if (-not (Test-Path -LiteralPath $stderrFile)) { return }
+        $content = Get-Content -LiteralPath $stderrFile -Raw -ErrorAction SilentlyContinue
+        if ($null -eq $content) { return }
+        if ($content.Length -gt $stderrPos) {
+            $chunk = $content.Substring($stderrPos)
+            $stderrPos = $content.Length
+            foreach ($line in ($chunk -split "`n")) {
+                $t = $line.Trim()
+                if ($t) { Append-Log ("  server: " + $t) }
+            }
+        }
+    })
+
+    $cleanupFiles = @($stdoutFile, $stderrFile)
+    if ($stdinFile) { $cleanupFiles += $stdinFile }
+
+    $worker.add_RunWorkerCompleted({
+        param($sender, $e)
+        if ($script:ActiveTimer) {
+            $script:ActiveTimer.Stop()
+            $script:ActiveTimer.Dispose()
+            $script:ActiveTimer = $null
+        }
+        try { Remove-Item -LiteralPath $cleanupFiles -Force -ErrorAction SilentlyContinue } catch { }
+        Reset-RemoteBusyState
+        if ($e.Error) {
+            Set-Status 'Error.'
+            Append-Log ("REMOTE FAILED: " + $e.Error.Message)
+            [System.Windows.Forms.MessageBox]::Show($e.Error.Message, 'Server error', 'OK', 'Error') | Out-Null
+            return
+        }
+        $result = $e.Result
+        if ($result.ExitCode -ne 0) {
+            $msg = if ($result.Stderr) { $result.Stderr.Trim() } else { ("ssh exit code " + $result.ExitCode) }
+            Set-Status 'Error.'
+            Append-Log ("REMOTE FAILED: " + $msg)
+            [System.Windows.Forms.MessageBox]::Show($msg, 'Server error', 'OK', 'Error') | Out-Null
+            return
+        }
+        & $OnComplete $result.Stdout
+    })
+
+    $timer.Start()
+    $worker.RunWorkerAsync(@{
+        SshArgs    = $sshArgs
+        StdoutFile = $stdoutFile
+        StderrFile = $stderrFile
+        StdinFile  = $stdinFile
+    })
+}
+
+function Start-UploadJob {
+    param(
+        [string[]]$FilePaths,
+        [scriptblock]$OnComplete
+    )
+    if ($script:RemoteBusy) {
+        [System.Windows.Forms.MessageBox]::Show('A server operation is already running. Please wait.', 'Busy', 'OK', 'Information') | Out-Null
+        return
+    }
+    if (-not $FilePaths -or $FilePaths.Count -eq 0) { return }
+
+    Sync-Config
+    $qInc = ConvertTo-RemoteQuoted $script:IncomingDir
+    try {
+        $mkdirArgs = Get-SshArgumentList ("mkdir -p {0}" -f $qInc)
+        $p = Start-Process -FilePath 'ssh' -ArgumentList $mkdirArgs -NoNewWindow -PassThru -Wait
+        if ($p.ExitCode -ne 0) { throw "Could not create incoming dir on server (ssh exit $($p.ExitCode))." }
+    }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Upload failed', 'OK', 'Error') | Out-Null
+        return
+    }
+
+    Set-Busy $true
+    $n = $FilePaths.Count
+    Set-Status ("Uploading 0/{0}..." -f $n)
+    Append-Log ("Uploading {0} file(s) via scp..." -f $n)
+
+    $target = "{0}:{1}/" -f (Get-SshTarget), $script:IncomingDir
+    $worker = New-Object System.ComponentModel.BackgroundWorker
+    $worker.WorkerReportsProgress = $true
+    $worker.add_DoWork({
+        param($sender, $e)
+        $arg = $e.Argument
+        $i = 0
+        foreach ($file in @($arg.Files)) {
+            $i++
+            $name = [System.IO.Path]::GetFileName($file)
+            $sender.ReportProgress([int](100 * ($i - 1) / $arg.Files.Count), ("Uploading {0}/{1}: {2}" -f $i, $arg.Files.Count, $name))
+            $scpArgs = @(
+                '-o', 'BatchMode=yes',
+                '-o', 'ConnectTimeout=20',
+                '-o', 'ServerAliveInterval=30',
+                $file,
+                $arg.Target
+            )
+            $proc = Start-Process -FilePath 'scp' -ArgumentList $scpArgs -NoNewWindow -PassThru -Wait
+            if ($proc.ExitCode -ne 0) {
+                throw ("scp failed for {0} (exit {1})" -f $name, $proc.ExitCode)
+            }
+        }
+        $e.Result = $arg.Files.Count
+    })
+    $worker.add_ProgressChanged({
+        param($sender, $e)
+        Set-Status ([string]$e.UserState)
+        Append-Log ([string]$e.UserState)
+    })
+    $worker.add_RunWorkerCompleted({
+        param($sender, $e)
+        Reset-RemoteBusyState
+        if ($e.Error) {
+            Set-Status 'Error.'
+            Append-Log ("UPLOAD FAILED: " + $e.Error.Message)
+            [System.Windows.Forms.MessageBox]::Show($e.Error.Message, 'Upload failed', 'OK', 'Error') | Out-Null
+            return
+        }
+        Append-Log ("Upload complete ({0} file(s))." -f $e.Result)
+        & $OnComplete
+    })
+    $worker.RunWorkerAsync(@{ Files = @($FilePaths); Target = $target })
+}
+
+# ---------- grid helpers ----------
+function Format-BookCell($book) {
+    return ("{0}  #{1}" -f $book.title, $book.id)
+}
+
+function Get-BookIdFromCell([string]$bookCell) {
+    if ([string]::IsNullOrWhiteSpace($bookCell)) { return $null }
+    if ($bookCell -notmatch '#(\d+)\s*$') { return $null }
+    return [int]$Matches[1]
+}
+
+function Find-BookGuess([string]$fileName) {
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($fileName)
+    $norm = ($stem -replace '[_\.]+', ' ').Trim()
+    if ([string]::IsNullOrWhiteSpace($norm)) { return $null }
+
+    $hits = New-Object System.Collections.ArrayList
+    foreach ($b in @($script:Books)) {
+        $t = [string]$b.title
+        if ($t.Length -lt 4) { continue }
+        if ($norm.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            [void]$hits.Add($b); continue
+        }
+        if ($norm.Length -ge 8 -and $t.IndexOf($norm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            [void]$hits.Add($b)
+        }
+    }
+    if ($hits.Count -eq 0) { return $null }
+    return ($hits | Sort-Object { $_.title.Length } -Descending | Select-Object -First 1)
+}
+
+function Get-NextTrackNumber([int]$bookId, $exceptRow) {
+    $max = 0
+    foreach ($row in $script:Grid.Rows) {
+        if ($null -eq $row.Tag) { continue }
+        if ($exceptRow -and [object]::ReferenceEquals($row, $exceptRow)) { continue }
+        $id = $null
+        if ($row.Tag.Status -eq 'registered') {
+            $id = Get-BookIdFromCell ([string]$row.Cells['colBook'].Value)
+        }
+        elseif ($row.Tag.Status -eq 'incoming') {
+            $id = Get-BookIdFromCell ([string]$row.Cells['colBook'].Value)
+        }
+        if ($id -ne $bookId) { continue }
+        $n = 0
+        [int]::TryParse([string]$row.Cells['colTrack'].Value, [ref]$n) | Out-Null
+        if ($n -gt $max) { $max = $n }
+    }
+    return ($max + 1)
+}
+
+function Apply-Filter {
+    if (-not $script:FilterBox) { return }
+    $f = [string]$script:FilterBox.SelectedItem
+    foreach ($row in $script:Grid.Rows) {
+        if ($null -eq $row.Tag) { continue }
+        $st = [string]$row.Tag.Status
+        $show = $true
+        if ($f -eq 'Unregistered') { $show = ($st -eq 'incoming') }
+        elseif ($f -eq 'Registered') { $show = ($st -eq 'registered') }
+        elseif ($f -eq 'Orphans') { $show = ($st -eq 'orphan') }
+        $row.Visible = $show
+    }
+}
+
+function Render-Library($data) {
+    $script:Books = @($data.books)
+
+    $script:ColBook.Items.Clear()
+    foreach ($b in $script:Books) { [void]$script:ColBook.Items.Add((Format-BookCell $b)) }
+
+    $script:Grid.Rows.Clear()
+
+    foreach ($t in @($data.registered)) {
+        $bookDisplay = "{0}  #{1}" -f $t.book_title, $t.book_id
+        $info = ("{0} ch" -f $t.chapter_count)
+        if ($t.duration_seconds) { $info += (", {0}" -f (Format-Duration $t.duration_seconds)) }
+        $i = $script:Grid.Rows.Add(
+            [System.IO.Path]::GetFileName($t.file_path),
+            '',
+            'Registered',
+            $bookDisplay,
+            $t.title,
+            $t.track_number,
+            $info
+        )
+        $row = $script:Grid.Rows[$i]
+        $row.ReadOnly = $true
+        $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(235, 245, 235)
+        $row.Tag = [pscustomobject]@{ Status = 'registered'; FileName = [System.IO.Path]::GetFileName($t.file_path); TrackId = $t.track_id }
+    }
+
+    foreach ($f in @($data.incoming)) {
+        $defaultTitle = [System.IO.Path]::GetFileNameWithoutExtension($f.name)
+        $guess = Find-BookGuess $f.name
+        $bookCell = $null
+        $info = 'pick a book'
+        if ($guess) {
+            $bookCell = Format-BookCell $guess
+            $info = 'guessed from filename'
+        }
+        $i = $script:Grid.Rows.Add(
+            $f.name,
+            ("{0} MB" -f $f.sizeMB),
+            'Unregistered',
+            $bookCell,
+            $defaultTitle,
+            1,
+            $info
+        )
+        $row = $script:Grid.Rows[$i]
+        $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(255, 248, 225)
+        $row.Tag = [pscustomobject]@{ Status = 'incoming'; FileName = $f.name; TrackId = $null }
+        if ($guess) {
+            $row.Cells['colTrack'].Value = Get-NextTrackNumber ([int]$guess.id) $row
+        }
+    }
+
+    foreach ($o in @($data.orphans)) {
+        $name = [string]$o
+        $i = $script:Grid.Rows.Add($name, '', 'Orphan', $null, '', '', 'on disk, no track row')
+        $row = $script:Grid.Rows[$i]
+        $row.ReadOnly = $true
+        $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(255, 235, 235)
+        $row.Tag = [pscustomobject]@{ Status = 'orphan'; FileName = $name; TrackId = $null }
+    }
+
+    Apply-Filter
+    $orphanCount = @($data.orphans).Count
+    Set-Status ("Loaded: {0} registered, {1} unregistered, {2} orphan file(s)." -f @($data.registered).Count, @($data.incoming).Count, $orphanCount)
+    Append-Log ("Refreshed. {0} books, {1} incoming, {2} registered." -f $script:Books.Count, @($data.incoming).Count, @($data.registered).Count)
+    if ($orphanCount -gt 0) { Append-Log ("Note: {0} orphan file(s) in uploads/books with no track row." -f $orphanCount) }
+}
+
+function Get-IncomingBatch {
+    param([bool]$SelectedOnly)
+    $batch = New-Object System.Collections.ArrayList
+    $rows = if ($SelectedOnly) { @($script:Grid.SelectedRows) } else { @($script:Grid.Rows) }
+    if ($SelectedOnly -and $rows.Count -eq 0 -and $script:Grid.SelectedCells.Count -gt 0) {
+        $seen = @{}
+        $fromCells = New-Object System.Collections.ArrayList
+        foreach ($cell in $script:Grid.SelectedCells) {
+            $r = $cell.OwningRow
+            if ($seen.ContainsKey($r.Index)) { continue }
+            $seen[$r.Index] = $true
+            [void]$fromCells.Add($r)
+        }
+        $rows = @($fromCells)
+    }
+    foreach ($row in $rows) {
+        if ($null -eq $row.Tag) { continue }
+        if ($row.Tag.Status -ne 'incoming') { continue }
+        $bookId = Get-BookIdFromCell ([string]$row.Cells['colBook'].Value)
+        if ($null -eq $bookId) { continue }
+        $title = [string]$row.Cells['colTitle'].Value
+        $track = 1
+        [int]::TryParse([string]$row.Cells['colTrack'].Value, [ref]$track) | Out-Null
+        [void]$batch.Add(@{ file = $row.Tag.FileName; bookId = $bookId; trackNumber = $track; title = $title })
+    }
+    return $batch
+}
+
+# ---------- actions ----------
+function Refresh-Library {
+    Sync-Config
+    $qInc = ConvertTo-RemoteQuoted $script:IncomingDir
+    Start-RemoteJob `
+        -RemoteCmd (Get-ToolCommand 'scan' $qInc) `
+        -StatusMessage 'Loading from server...' `
+        -OnComplete {
+            param([string]$Stdout)
+            try { Render-Library (ConvertFrom-ServerJson $Stdout) }
+            catch {
+                Set-Status 'Error.'
+                Append-Log ("REFRESH FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Refresh failed', 'OK', 'Error') | Out-Null
+            }
+        }
+}
+
+function Test-Connection {
+    Sync-Config
+    Start-RemoteJob `
+        -RemoteCmd (Get-ToolCommand 'ping') `
+        -StatusMessage 'Testing SSH + sudo + node...' `
+        -OnComplete {
+            param([string]$Stdout)
+            try {
+                $data = ConvertFrom-ServerJson $Stdout
+                if (-not $data.ok) { throw ("Server error: " + $data.error) }
+                $msg = "Connected. Node $($data.node), uploads $($data.uploadRoot)"
+                Set-Status $msg
+                Append-Log $msg
+                Export-LibraryConfig
+            }
+            catch {
+                Set-Status 'Error.'
+                Append-Log ("TEST FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Connection test failed', 'OK', 'Error') | Out-Null
+            }
+        }
+}
+
+function Upload-FileList([string[]]$paths) {
+    $audio = @('.m4b', '.m4a', '.mp3', '.aac', '.ogg', '.oga', '.flac', '.wav')
+    $ok = @()
+    foreach ($p in $paths) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+        if ($audio -contains $ext) { $ok += $p }
+        else { Append-Log ("Skipping non-audio: " + [System.IO.Path]::GetFileName($p)) }
+    }
+    if ($ok.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('No audio files to upload.', 'Upload', 'OK', 'Information') | Out-Null
+        return
+    }
+    Start-UploadJob -FilePaths $ok -OnComplete { Refresh-Library }
+}
+
+function Upload-Files {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Multiselect = $true
+    $dlg.Filter = 'Audio files|*.m4b;*.m4a;*.mp3;*.aac;*.ogg;*.flac;*.wav|All files|*.*'
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    Upload-FileList @($dlg.FileNames)
+}
+
+function Register-Unregistered {
+    Sync-Config
+    $batch = Get-IncomingBatch -SelectedOnly $false
+    if ($batch.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("No unregistered files have a book assigned. Pick a book in the Book column first (or click Guess books).", 'Nothing to register', 'OK', 'Information') | Out-Null
+        return
+    }
+
+    $msg = "Register {0} file(s)?`n`nLarge stereo m4b files are transcoded on the server (often 15–45 min per book). The window stays responsive; watch the log for ffmpeg progress." -f $batch.Count
+    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Confirm', 'YesNo', 'Question') -ne 'Yes') { return }
+
+    $json = @($batch) | ConvertTo-Json -Depth 10 -Compress
+    $qInc = ConvertTo-RemoteQuoted $script:IncomingDir
+    Start-RemoteJob `
+        -RemoteCmd ((Get-ToolCommand 'register' $qInc) + ' -') `
+        -StdinText $json `
+        -StatusMessage ("Registering {0} file(s) — see log for server progress..." -f $batch.Count) `
+        -OnComplete {
+            param([string]$Stdout)
+            try {
+                $data = ConvertFrom-ServerJson $Stdout
+                if (-not $data.ok) { throw ("Server error: " + $data.error) }
+                foreach ($r in @($data.results)) {
+                    if ($r.ok) {
+                        $extra = $r.optimizeAction
+                        Append-Log ("OK    {0}  (track {1}, {2} chapters, {3})" -f $r.file, $r.trackId, $r.chapterCount, $extra)
+                    }
+                    else { Append-Log ("FAIL  {0}  - {1}" -f $r.file, $r.error) }
+                }
+                Set-Status 'Register complete. Refreshing...'
+                Refresh-Library
+            }
+            catch {
+                Append-Log ("REGISTER FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Register failed', 'OK', 'Error') | Out-Null
+            }
+        }
+}
+
+function Discard-SelectedIncoming {
+    Sync-Config
+    $names = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $source = @($script:Grid.SelectedRows)
+    if ($source.Count -eq 0) {
+        foreach ($cell in $script:Grid.SelectedCells) {
+            $r = $cell.OwningRow
+            if ($seen.ContainsKey($r.Index)) { continue }
+            $seen[$r.Index] = $true
+            $source += $r
+        }
+    }
+    foreach ($row in $source) {
+        if ($null -eq $row.Tag) { continue }
+        if ($row.Tag.Status -ne 'incoming') { continue }
+        [void]$names.Add($row.Tag.FileName)
+    }
+    if ($names.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('Select one or more Unregistered rows first.', 'Nothing to discard', 'OK', 'Information') | Out-Null
+        return
+    }
+    if ([System.Windows.Forms.MessageBox]::Show(("Delete {0} incoming file(s) from the server? This cannot be undone." -f $names.Count), 'Confirm discard', 'YesNo', 'Warning') -ne 'Yes') { return }
+
+    $json = (@{ files = @($names) } | ConvertTo-Json -Depth 10 -Compress)
+    $qInc = ConvertTo-RemoteQuoted $script:IncomingDir
+    Start-RemoteJob `
+        -RemoteCmd ((Get-ToolCommand 'discard' $qInc) + ' -') `
+        -StdinText $json `
+        -StatusMessage ("Discarding {0} file(s)..." -f $names.Count) `
+        -OnComplete {
+            param([string]$Stdout)
+            try {
+                $data = ConvertFrom-ServerJson $Stdout
+                if (-not $data.ok) { throw ("Server error: " + $data.error) }
+                foreach ($r in @($data.results)) {
+                    if ($r.ok) { Append-Log ("DELETED {0}" -f $r.file) }
+                    else { Append-Log ("FAIL    {0} - {1}" -f $r.file, $r.error) }
+                }
+                Refresh-Library
+            }
+            catch {
+                Append-Log ("DISCARD FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Discard failed', 'OK', 'Error') | Out-Null
+            }
+        }
+}
+
+function New-Book {
+    $title = [Microsoft.VisualBasic.Interaction]::InputBox('Book title:', 'New book', '')
+    if ([string]::IsNullOrWhiteSpace($title)) { return }
+    $author = [Microsoft.VisualBasic.Interaction]::InputBox('Author:', 'New book', 'Unknown')
+
+    Sync-Config
+    $json = (@{ title = $title; author = $author } | ConvertTo-Json -Depth 10 -Compress)
+    Start-RemoteJob `
+        -RemoteCmd ((Get-ToolCommand 'create-book') + ' -') `
+        -StdinText $json `
+        -StatusMessage ("Creating book '{0}'..." -f $title) `
+        -OnComplete {
+            param([string]$Stdout)
+            try {
+                $data = ConvertFrom-ServerJson $Stdout
+                if (-not $data.ok) { throw ("Server error: " + $data.error) }
+                Append-Log ("Created book '{0}' (id {1})." -f $title, $data.bookId)
+                Refresh-Library
+            }
+            catch {
+                Append-Log ("NEW BOOK FAILED: " + $_.Exception.Message)
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'New book failed', 'OK', 'Error') | Out-Null
+            }
+        }
+}
+
+function Guess-Books {
+    if ($script:Books.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('Load from server first so book titles are available.', 'Guess books', 'OK', 'Information') | Out-Null
+        return
+    }
+    $n = 0
+    foreach ($row in $script:Grid.Rows) {
+        if ($null -eq $row.Tag -or $row.Tag.Status -ne 'incoming') { continue }
+        if (-not [string]::IsNullOrWhiteSpace([string]$row.Cells['colBook'].Value)) { continue }
+        $guess = Find-BookGuess $row.Tag.FileName
+        if (-not $guess) { continue }
+        $row.Cells['colBook'].Value = Format-BookCell $guess
+        $row.Cells['colTrack'].Value = Get-NextTrackNumber ([int]$guess.id) $row
+        $row.Cells['colInfo'].Value = 'guessed from filename'
+        $n++
+    }
+    Append-Log ("Guessed books for {0} file(s)." -f $n)
+    Set-Status ("Guessed {0} book assignment(s)." -f $n)
+}
+
 # ---------- UI ----------
 $script:Form = New-Object System.Windows.Forms.Form
 $script:Form.Text = 'Fankhauser Audio - Library Manager'
-$script:Form.Size = New-Object System.Drawing.Size(900, 640)
+$script:Form.Size = New-Object System.Drawing.Size(1100, 720)
+$script:Form.MinimumSize = New-Object System.Drawing.Size(900, 560)
 $script:Form.StartPosition = 'CenterScreen'
+$script:Form.AllowDrop = $true
 
-# top config panel
 $top = New-Object System.Windows.Forms.TableLayoutPanel
-$top.Dock = 'Top'; $top.Height = 96; $top.ColumnCount = 4; $top.RowCount = 2; $top.Padding = '6,6,6,6'
+$top.Dock = 'Top'; $top.Height = 100; $top.ColumnCount = 4; $top.RowCount = 2; $top.Padding = '6,6,6,6'
 1..4 | ForEach-Object { [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 25))) }
-[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 60)))
-[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 40)))
+[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 62)))
+[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 38)))
 
 function Add-Field($labelText, $value, $col, $rowIdx) {
     $p = New-Object System.Windows.Forms.Panel; $p.Dock = 'Fill'
@@ -246,25 +758,50 @@ $script:TbUser     = Add-Field 'User'              $script:User        1 0
 $script:TbNode     = Add-Field 'Node path'         $script:NodePath    2 0
 $script:TbIncoming = Add-Field 'Incoming dir'      $script:IncomingDir 3 0
 
+$btnRow = New-Object System.Windows.Forms.TableLayoutPanel
+$btnRow.Dock = 'Fill'; $btnRow.ColumnCount = 3
+[void]$btnRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 40)))
+[void]$btnRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 30)))
+[void]$btnRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 30)))
+
 $btnRefresh = New-Object System.Windows.Forms.Button
 $btnRefresh.Text = 'Load from server'; $btnRefresh.Dock = 'Fill'
-$top.Controls.Add($btnRefresh, 0, 1)
-$top.SetColumnSpan($btnRefresh, 4)
-# (added to the form later, in correct dock order)
+$script:BtnRefresh = $btnRefresh
+$btnTest = New-Object System.Windows.Forms.Button
+$btnTest.Text = 'Test connection'; $btnTest.Dock = 'Fill'
+$script:BtnTest = $btnTest
 
-# grid
+$filterWrap = New-Object System.Windows.Forms.Panel; $filterWrap.Dock = 'Fill'
+$filterLbl = New-Object System.Windows.Forms.Label; $filterLbl.Text = 'Show'; $filterLbl.Dock = 'Left'; $filterLbl.Width = 40; $filterLbl.TextAlign = 'MiddleLeft'
+$script:FilterBox = New-Object System.Windows.Forms.ComboBox
+$script:FilterBox.DropDownStyle = 'DropDownList'
+$script:FilterBox.Dock = 'Fill'
+[void]$script:FilterBox.Items.AddRange(@('All', 'Unregistered', 'Registered', 'Orphans'))
+$script:FilterBox.SelectedIndex = 0
+$filterWrap.Controls.Add($script:FilterBox)
+$filterWrap.Controls.Add($filterLbl)
+
+$btnRow.Controls.Add($btnRefresh, 0, 0)
+$btnRow.Controls.Add($btnTest, 1, 0)
+$btnRow.Controls.Add($filterWrap, 2, 0)
+$top.Controls.Add($btnRow, 0, 1)
+$top.SetColumnSpan($btnRow, 4)
+
 $script:Grid = New-Object System.Windows.Forms.DataGridView
 $script:Grid.Dock = 'Fill'
 $script:Grid.AllowUserToAddRows = $false
 $script:Grid.AllowUserToDeleteRows = $false
 $script:Grid.RowHeadersVisible = $false
 $script:Grid.SelectionMode = 'CellSelect'
+$script:Grid.MultiSelect = $true
+$script:Grid.EditMode = 'EditOnEnter'
 $script:Grid.AutoSizeColumnsMode = 'Fill'
+$script:Grid.AllowDrop = $true
 
 $colFile = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
 $colFile.Name = 'colFile'; $colFile.HeaderText = 'File'; $colFile.ReadOnly = $true; $colFile.FillWeight = 200
 $colSize = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
-$colSize.Name = 'colSize'; $colSize.HeaderText = 'Size'; $colSize.ReadOnly = $true; $colSize.FillWeight = 60
+$colSize.Name = 'colSize'; $colSize.HeaderText = 'Size'; $colSize.ReadOnly = $true; $colSize.FillWeight = 55
 $colStatus = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
 $colStatus.Name = 'colStatus'; $colStatus.HeaderText = 'Status'; $colStatus.ReadOnly = $true; $colStatus.FillWeight = 80
 $script:ColBook = New-Object System.Windows.Forms.DataGridViewComboBoxColumn
@@ -274,7 +811,7 @@ $colTitle.Name = 'colTitle'; $colTitle.HeaderText = 'Title'; $colTitle.FillWeigh
 $colTrack = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
 $colTrack.Name = 'colTrack'; $colTrack.HeaderText = 'Track #'; $colTrack.FillWeight = 50
 $colInfo = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
-$colInfo.Name = 'colInfo'; $colInfo.HeaderText = 'Info'; $colInfo.ReadOnly = $true; $colInfo.FillWeight = 90
+$colInfo.Name = 'colInfo'; $colInfo.HeaderText = 'Info'; $colInfo.ReadOnly = $true; $colInfo.FillWeight = 110
 
 [void]$script:Grid.Columns.Add($colFile)
 [void]$script:Grid.Columns.Add($colSize)
@@ -284,49 +821,110 @@ $colInfo.Name = 'colInfo'; $colInfo.HeaderText = 'Info'; $colInfo.ReadOnly = $tr
 [void]$script:Grid.Columns.Add($colTrack)
 [void]$script:Grid.Columns.Add($colInfo)
 
-# swallow combo-box "value not in list" noise
-$script:Grid.Add_DataError({ param($s,$e) $e.ThrowException = $false })
+$script:Grid.Add_DataError({ param($s, $e) $e.ThrowException = $false })
+$script:Grid.Add_CurrentCellDirtyStateChanged({
+    if ($script:Grid.IsCurrentCellDirty -and $script:Grid.CurrentCell -and $script:Grid.CurrentCell.OwningColumn.Name -eq 'colBook') {
+        $script:Grid.CommitEdit([System.Windows.Forms.DataGridViewDataErrorContexts]::Commit)
+    }
+})
+$script:Grid.Add_CellValueChanged({
+    param($s, $e)
+    try {
+        if ($e.RowIndex -lt 0) { return }
+        if ($script:Grid.Columns[$e.ColumnIndex].Name -ne 'colBook') { return }
+        $row = $script:Grid.Rows[$e.RowIndex]
+        if ($null -eq $row.Tag -or $row.Tag.Status -ne 'incoming') { return }
+        $bookId = Get-BookIdFromCell ([string]$row.Cells['colBook'].Value)
+        if ($null -eq $bookId) { return }
+        $row.Cells['colTrack'].Value = Get-NextTrackNumber $bookId $row
+        $row.Cells['colInfo'].Value = 'book assigned'
+    }
+    catch { }
+})
 
-# (added to the form later, in correct dock order)
-
-# bottom: buttons + status + log
 $bottom = New-Object System.Windows.Forms.Panel
-$bottom.Dock = 'Bottom'; $bottom.Height = 150
+$bottom.Dock = 'Bottom'; $bottom.Height = 168
 
 $btnUpload = New-Object System.Windows.Forms.Button
 $btnUpload.Text = 'Upload file(s)...'; $btnUpload.Location = '8,8'; $btnUpload.Size = '120,28'
+$script:BtnUpload = $btnUpload
 $btnRegister = New-Object System.Windows.Forms.Button
-$btnRegister.Text = 'Register all unregistered'; $btnRegister.Location = '136,8'; $btnRegister.Size = '170,28'
+$btnRegister.Text = 'Register assigned'; $btnRegister.Location = '132,8'; $btnRegister.Size = '140,28'
+$script:BtnRegister = $btnRegister
+$btnDiscard = New-Object System.Windows.Forms.Button
+$btnDiscard.Text = 'Discard selected'; $btnDiscard.Location = '276,8'; $btnDiscard.Size = '130,28'
+$script:BtnDiscard = $btnDiscard
 $btnNewBook = New-Object System.Windows.Forms.Button
-$btnNewBook.Text = 'New book...'; $btnNewBook.Location = '314,8'; $btnNewBook.Size = '100,28'
+$btnNewBook.Text = 'New book...'; $btnNewBook.Location = '410,8'; $btnNewBook.Size = '100,28'
+$script:BtnNewBook = $btnNewBook
+$btnGuess = New-Object System.Windows.Forms.Button
+$btnGuess.Text = 'Guess books'; $btnGuess.Location = '514,8'; $btnGuess.Size = '110,28'
+$script:BtnGuess = $btnGuess
 
 $script:StatusLabel = New-Object System.Windows.Forms.Label
-$script:StatusLabel.Text = 'Ready.'; $script:StatusLabel.Location = '8,44'; $script:StatusLabel.AutoSize = $true
+$script:StatusLabel.Text = 'Ready. Load from server, or drag audio files onto this window.'
+$script:StatusLabel.Location = '8,42'; $script:StatusLabel.AutoSize = $true
+
+$script:Progress = New-Object System.Windows.Forms.ProgressBar
+$script:Progress.Location = '8,62'; $script:Progress.Size = '1070,12'
+$script:Progress.Anchor = 'Top,Left,Right'
+$script:Progress.Visible = $false
+$script:Progress.Style = 'Marquee'
+$script:Progress.MarqueeAnimationSpeed = 30
 
 $script:LogBox = New-Object System.Windows.Forms.TextBox
 $script:LogBox.Multiline = $true; $script:LogBox.ScrollBars = 'Vertical'; $script:LogBox.ReadOnly = $true
-$script:LogBox.Location = '8,68'; $script:LogBox.Size = '864,74'
-$script:LogBox.Anchor = 'Top,Left,Right'
+$script:LogBox.Location = '8,80'; $script:LogBox.Size = '1070,80'
+$script:LogBox.Anchor = 'Top,Bottom,Left,Right'
 $script:LogBox.Font = New-Object System.Drawing.Font('Consolas', 8)
 
-$bottom.Controls.AddRange(@($btnUpload, $btnRegister, $btnNewBook, $script:StatusLabel, $script:LogBox))
+$bottom.Controls.AddRange(@(
+    $btnUpload, $btnRegister, $btnDiscard, $btnNewBook, $btnGuess,
+    $script:StatusLabel, $script:Progress, $script:LogBox
+))
 
-# Add to the form in dock order: Fill control FIRST (back of z-order), then the edges.
 $script:Form.Controls.Add($script:Grid)
 $script:Form.Controls.Add($top)
 $script:Form.Controls.Add($bottom)
 
-# wire config textboxes back to script vars before each action
-function Sync-Config {
-    $script:Server      = $script:TbServer.Text.Trim()
-    $script:User        = $script:TbUser.Text.Trim()
-    $script:NodePath    = $script:TbNode.Text.Trim()
-    $script:IncomingDir = $script:TbIncoming.Text.Trim()
+function Handle-FileDrop($e) {
+    if (-not $e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { return }
+    $files = @($e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop))
+    Upload-FileList $files
 }
 
-$btnRefresh.Add_Click({ Sync-Config; Refresh-Library })
-$btnUpload.Add_Click({ Sync-Config; Upload-Files })
-$btnRegister.Add_Click({ Sync-Config; Register-Unregistered })
-$btnNewBook.Add_Click({ Sync-Config; New-Book })
+$dragOver = {
+    param($s, $e)
+    if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $e.Effect = 'Copy' }
+    else { $e.Effect = 'None' }
+}
+$script:Form.Add_DragEnter($dragOver)
+$script:Grid.Add_DragEnter($dragOver)
+$script:Form.Add_DragDrop({ param($s, $e) Handle-FileDrop $e })
+$script:Grid.Add_DragDrop({ param($s, $e) Handle-FileDrop $e })
 
+$script:FilterBox.Add_SelectedIndexChanged({ Apply-Filter })
+
+try { Install-CtrlCHandler } catch { }
+
+$script:Form.Add_FormClosing({
+    param($sender, $e)
+    try { Export-LibraryConfig } catch { }
+    if ($script:RemoteBusy) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "A server operation is still running (register/scan may take a long time).`n`nClose anyway? The server job will keep running in the background.",
+            'Job in progress', 'YesNo', 'Warning')
+        if ($ans -ne 'Yes') { $e.Cancel = $true }
+    }
+})
+
+Register-SafeClickHandler $btnRefresh  { Refresh-Library }
+Register-SafeClickHandler $btnTest     { Test-Connection }
+Register-SafeClickHandler $btnUpload   { Sync-Config; Upload-Files }
+Register-SafeClickHandler $btnRegister { Register-Unregistered }
+Register-SafeClickHandler $btnDiscard  { Discard-SelectedIncoming }
+Register-SafeClickHandler $btnNewBook  { New-Book }
+Register-SafeClickHandler $btnGuess    { Guess-Books }
+
+Append-Log 'Ready. Connection settings persist in %APPDATA%\FankhauserAudio\library.json'
 [void]$script:Form.ShowDialog()
