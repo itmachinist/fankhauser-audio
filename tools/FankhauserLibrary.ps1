@@ -788,16 +788,30 @@ $script:Form.StartPosition = 'CenterScreen'
 $script:Form.AllowDrop = $true
 
 $top = New-Object System.Windows.Forms.TableLayoutPanel
-$top.Dock = 'Top'; $top.Height = 100; $top.ColumnCount = 4; $top.RowCount = 2; $top.Padding = '6,6,6,6'
+$top.Dock = 'Fill'
+$top.AutoSize = $true
+$top.AutoSizeMode = 'GrowAndShrink'
+$top.ColumnCount = 4
+$top.RowCount = 2
+$top.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 4)
 1..4 | ForEach-Object { [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 25))) }
-[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 62)))
-[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 38)))
+[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
 function Add-Field($labelText, $value, $col, $rowIdx) {
-    $p = New-Object System.Windows.Forms.Panel; $p.Dock = 'Fill'
-    $l = New-Object System.Windows.Forms.Label; $l.Text = $labelText; $l.Dock = 'Top'; $l.Height = 16
-    $t = New-Object System.Windows.Forms.TextBox; $t.Text = $value; $t.Dock = 'Top'
-    $p.Controls.Add($t); $p.Controls.Add($l)
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Dock = 'Fill'
+    $p.Height = 48
+    $p.Margin = New-Object System.Windows.Forms.Padding(4, 2, 4, 2)
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $labelText
+    $l.Dock = 'Top'
+    $l.Height = 18
+    $t = New-Object System.Windows.Forms.TextBox
+    $t.Text = $value
+    $t.Dock = 'Top'
+    $p.Controls.Add($t)
+    $p.Controls.Add($l)
     $top.Controls.Add($p, $col, $rowIdx)
     return $t
 }
@@ -807,32 +821,39 @@ $script:TbUser     = Add-Field 'User'              $script:User        1 0
 $script:TbNode     = Add-Field 'Node path'         $script:NodePath    2 0
 $script:TbIncoming = Add-Field 'Incoming dir'      $script:IncomingDir 3 0
 
-$btnRow = New-Object System.Windows.Forms.TableLayoutPanel
-$btnRow.Dock = 'Fill'; $btnRow.ColumnCount = 3
-[void]$btnRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 40)))
-[void]$btnRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 30)))
-[void]$btnRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 30)))
+$btnRow = New-Object System.Windows.Forms.FlowLayoutPanel
+$btnRow.Dock = 'Fill'
+$btnRow.AutoSize = $true
+$btnRow.AutoSizeMode = 'GrowAndShrink'
+$btnRow.WrapContents = $false
+$btnRow.Padding = New-Object System.Windows.Forms.Padding(4, 2, 4, 6)
 
 $btnRefresh = New-Object System.Windows.Forms.Button
-$btnRefresh.Text = 'Load from server'; $btnRefresh.Dock = 'Fill'
+$btnRefresh.Text = 'Load from server'
+$btnRefresh.AutoSize = $true
+$btnRefresh.Margin = New-Object System.Windows.Forms.Padding(3)
 $script:BtnRefresh = $btnRefresh
+
 $btnTest = New-Object System.Windows.Forms.Button
-$btnTest.Text = 'Test connection'; $btnTest.Dock = 'Fill'
+$btnTest.Text = 'Test connection'
+$btnTest.AutoSize = $true
+$btnTest.Margin = New-Object System.Windows.Forms.Padding(3)
 $script:BtnTest = $btnTest
 
-$filterWrap = New-Object System.Windows.Forms.Panel; $filterWrap.Dock = 'Fill'
-$filterLbl = New-Object System.Windows.Forms.Label; $filterLbl.Text = 'Show'; $filterLbl.Dock = 'Left'; $filterLbl.Width = 40; $filterLbl.TextAlign = 'MiddleLeft'
+$filterLbl = New-Object System.Windows.Forms.Label
+$filterLbl.Text = 'Show'
+$filterLbl.AutoSize = $true
+$filterLbl.Margin = New-Object System.Windows.Forms.Padding(16, 8, 4, 0)
+$filterLbl.TextAlign = 'MiddleLeft'
+
 $script:FilterBox = New-Object System.Windows.Forms.ComboBox
 $script:FilterBox.DropDownStyle = 'DropDownList'
-$script:FilterBox.Dock = 'Fill'
+$script:FilterBox.Width = 140
+$script:FilterBox.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 3)
 [void]$script:FilterBox.Items.AddRange(@('All', 'Unregistered', 'Registered', 'Orphans'))
 $script:FilterBox.SelectedIndex = 0
-$filterWrap.Controls.Add($script:FilterBox)
-$filterWrap.Controls.Add($filterLbl)
 
-$btnRow.Controls.Add($btnRefresh, 0, 0)
-$btnRow.Controls.Add($btnTest, 1, 0)
-$btnRow.Controls.Add($filterWrap, 2, 0)
+$btnRow.Controls.AddRange(@($btnRefresh, $btnTest, $filterLbl, $script:FilterBox))
 $top.Controls.Add($btnRow, 0, 1)
 $top.SetColumnSpan($btnRow, 4)
 
@@ -892,7 +913,8 @@ $script:Grid.Add_CellValueChanged({
 })
 
 $bottom = New-Object System.Windows.Forms.Panel
-$bottom.Dock = 'Bottom'; $bottom.Height = 168
+$bottom.Dock = 'Fill'
+$bottom.Height = 168
 
 $btnUpload = New-Object System.Windows.Forms.Button
 $btnUpload.Text = 'Upload file(s)...'; $btnUpload.Location = '8,8'; $btnUpload.Size = '120,28'
@@ -931,9 +953,21 @@ $bottom.Controls.AddRange(@(
     $script:StatusLabel, $script:Progress, $script:LogBox
 ))
 
-$script:Form.Controls.Add($script:Grid)
-$script:Form.Controls.Add($top)
-$script:Form.Controls.Add($bottom)
+$root = New-Object System.Windows.Forms.TableLayoutPanel
+$root.Dock = 'Fill'
+$root.ColumnCount = 1
+$root.RowCount = 3
+[void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 168)))
+$top.Dock = 'Fill'
+$script:Grid.Dock = 'Fill'
+$bottom.Dock = 'Fill'
+$root.Controls.Add($top, 0, 0)
+$root.Controls.Add($script:Grid, 0, 1)
+$root.Controls.Add($bottom, 0, 2)
+$script:Form.Controls.Add($root)
 
 function Handle-FileDrop($e) {
     if (-not $e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { return }
