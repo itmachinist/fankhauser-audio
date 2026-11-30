@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audio Test</title>
+<style>
+  body { font: 16px -apple-system, system-ui, sans-serif; background: #1a1a2e; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 20px; }
+  button { font-size: 18px; padding: 12px 20px; margin: 4px 4px 4px 0; border-radius: 8px; border: 0; background: #0f3460; color: #fff; }
+  #log { margin-top: 16px; font: 12px ui-monospace, Menlo, monospace; white-space: pre-wrap; background: #000; padding: 8px; border-radius: 8px; max-height: 50vh; overflow-y: auto; }
+  .mode { color: #e94560; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Lock-screen audio test</h1>
+<p>Mode: <span class="mode" id="mode"></span></p>
+<p id="info">Loading your last-played track...</p>
+<button id="play">Play</button>
+<button id="pause">Pause</button>
+<button id="clear">Clear log</button>
+<audio id="a" playsinline preload="metadata"></audio>
+<div id="log"></div>
+<script>
+/* Read-only test page: plays your most recent track at its saved position.
+ * Does NOT save progress.
+ *   /audiotest.html            plain <audio>, no Media Session code at all
+ *   /audiotest.html?handlers=1 adds minimal Media Session metadata + play/pause handlers
+ */
+(function () {
+  var a = document.getElementById('a');
+  var logEl = document.getElementById('log');
+  var useHandlers = new URLSearchParams(location.search).get('handlers') === '1';
+  document.getElementById('mode').textContent = useHandlers ? 'minimal Media Session handlers' : 'plain <audio>, no handlers';
+
+  function log(msg) {
+    var t = new Date().toTimeString().slice(0, 8);
+    logEl.textContent = t + ' ' + msg + '  [ct=' + (a.currentTime || 0).toFixed(1) +
+      ' paused=' + a.paused + ' rs=' + a.readyState + ' hidden=' + document.hidden + ']\n' + logEl.textContent;
+  }
+
+  ['play', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'abort', 'error', 'ended', 'loadedmetadata', 'canplay'].forEach(function (ev) {
+    a.addEventListener(ev, function () {
+      log('event: ' + ev + (ev === 'error' && a.error ? ' code=' + a.error.code : ''));
+    });
+  });
+  document.addEventListener('visibilitychange', function () { log('visibility: ' + document.visibilityState); });
+  window.addEventListener('pageshow', function () { log('pageshow'); });
+  window.addEventListener('pagehide', function () { log('pagehide'); });
+
+  function doPlay(src) {
+    var p = a.play();
+    if (p && p.then) p.then(function () { log(src + ' play() ok'); }, function (e) { log(src + ' play() REJECTED: ' + e.name + ' ' + e.message); });
+  }
+
+  document.getElementById('play').onclick = function () { doPlay('button'); };
+  document.getElementById('pause').onclick = function () { a.pause(); log('button pause()'); };
+  document.getElementById('clear').onclick = function () { logEl.textContent = ''; };
+
+  fetch('/api/progress/recent', { credentials: 'same-origin' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.track_id) { document.getElementById('info').textContent = 'No recent track found. Log in to the app first.'; return; }
+      document.getElementById('info').textContent = (d.book_title || '') + ' - ' + (d.track_title || '') + ' @ ' + Math.round(d.position_seconds || 0) + 's';
+      a.src = '/api/stream/' + d.track_id;
+      a.addEventListener('loadedmetadata', function once() {
+        a.removeEventListener('loadedmetadata', once);
+        if (d.position_seconds > 0) a.currentTime = d.position_seconds;
+      });
+      if (useHandlers && 'mediaSession' in navigator) {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: d.track_title || 'Track', artist: d.book_title || 'Audio test' });
+        navigator.mediaSession.setActionHandler('play', function () { log('MediaSession play action'); doPlay('lockscreen'); });
+        navigator.mediaSession.setActionHandler('pause', function () { log('MediaSession pause action'); a.pause(); });
+      }
+      log('loaded track ' + d.track_id);
+    })
+    .catch(function (e) { document.getElementById('info').textContent = 'Failed to load: ' + e; });
+})();
+</script>
+</body>
+</html>
