@@ -2718,7 +2718,7 @@ window.addEventListener('pagehide', flushListeningState);
 
   function maintainPausedPosition() {
     if (pinnedPosition == null) return;
-    enforceElementPosition(pinnedPosition);
+     if (!document.hidden) enforceElementPosition(pinnedPosition);
     syncPositionStateAt(pinnedPosition, true);
     updatePlayerUiPosition(pinnedPosition);
   }
@@ -3160,7 +3160,7 @@ window.addEventListener('pagehide', flushListeningState);
     var pinned = pinPausedPosition();
     stopSessionAnchor();
     a.pause();
-    enforceElementPosition(pinned);
+    if (!document.hidden) enforceElementPosition(pinned);
     setMediaPaused();
     setPlayUi(false);
     maintainPausedPosition();
@@ -3261,7 +3261,6 @@ window.addEventListener('pagehide', flushListeningState);
       if (a.paused || pinnedPosition != null) {
         maintainPausedPosition();
         setMediaPaused();
-        if (document.hidden) startSessionAnchor();
       } else {
         stopSessionAnchor();
         healPlaybackState();
